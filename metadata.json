@@ -1,0 +1,6 @@
+{
+  "name": "Drawing Archive",
+  "description": "Keyboard- and gesture-driven archival drawing organizer with Cloudflare R2, Web Worker thumbnails, Gemini auto-tagging, and Firebase sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

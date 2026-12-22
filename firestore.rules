@@ -1,0 +1,258 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidDrawing(data) {
+      return data.keys().hasAll([
+          'ownerId', 'r2Key', 'originalPath', 'originalFilename', 'directoryPath',
+          'sizeBytes', 'width', 'height', 'mimeType', 'dHash', 'tagIds',
+          'trashed', 'trashedAt', 'aiAnalyzed', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'r2Key', 'originalPath', 'originalFilename', 'directoryPath',
+          'sizeBytes', 'width', 'height', 'mimeType', 'dHash', 'tagIds',
+          'trashed', 'trashedAt', 'aiAnalyzed', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.r2Key is string && data.r2Key.size() <= 300
+        && data.originalPath is string && data.originalPath.size() <= 1000
+        && data.originalFilename is string && data.originalFilename.size() <= 400
+        && data.directoryPath is string && data.directoryPath.size() <= 800
+        && data.sizeBytes is number && data.sizeBytes >= 0
+        && data.width is number && data.width >= 0
+        && data.height is number && data.height >= 0
+        && data.mimeType is string && data.mimeType.size() <= 120
+        && data.dHash is string && data.dHash.size() <= 64
+        && data.tagIds is list && data.tagIds.size() <= 100
+        && (data.tagIds.size() == 0 || (data.tagIds[0] is string && data.tagIds[0].size() <= 128))
+        && data.trashed is bool
+        && data.trashedAt is number && data.trashedAt >= 0
+        && data.aiAnalyzed is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCollection(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'drawingIds', 'locked', 'isAiSuggested',
+          'trashed', 'trashedAt', 'lastViewedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'drawingIds', 'locked', 'isAiSuggested',
+          'trashed', 'trashedAt', 'lastViewedAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.drawingIds is list && data.drawingIds.size() <= 5000
+        && (data.drawingIds.size() == 0 || (data.drawingIds[0] is string && data.drawingIds[0].size() <= 128))
+        && data.locked is bool
+        && data.isAiSuggested is bool
+        && data.trashed is bool
+        && data.trashedAt is number && data.trashedAt >= 0
+        && data.lastViewedAt is number && data.lastViewedAt >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTag(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'trashed', 'trashedAt', 'lastViewedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'trashed', 'trashedAt', 'lastViewedAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.trashed is bool
+        && data.trashedAt is number && data.trashedAt >= 0
+        && data.lastViewedAt is number && data.lastViewedAt >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidArchiveMeta(data, ownerId) {
+      return data.keys().hasAll([
+          'ownerId', 'totalImages', 'totalBytes', 'r2PublicBaseUrl',
+          'useCfTransform', 'workerUploadUrl', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'totalImages', 'totalBytes', 'r2PublicBaseUrl',
+          'useCfTransform', 'workerUploadUrl', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == ownerId
+        && data.ownerId == request.auth.uid
+        && data.totalImages is number && data.totalImages >= 0
+        && data.totalBytes is number && data.totalBytes >= 0
+        && data.r2PublicBaseUrl is string && data.r2PublicBaseUrl.size() <= 400
+        && data.useCfTransform is bool
+        && data.workerUploadUrl is string && data.workerUploadUrl.size() <= 400
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /drawings/{drawingId} {
+      allow get: if isVerifiedUser()
+        && isValidId(drawingId)
+        && existing().ownerId == request.auth.uid;
+
+      allow list: if isVerifiedUser()
+        && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(drawingId)
+        && isValidDrawing(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(drawingId)
+        && isValidDrawing(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['tagIds', 'aiAnalyzed', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['tagIds', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['trashed', 'trashedAt', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['r2Key', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['dHash', 'width', 'height', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(drawingId)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    match /collections/{collectionId} {
+      allow get: if isVerifiedUser()
+        && isValidId(collectionId)
+        && existing().ownerId == request.auth.uid;
+
+      allow list: if isVerifiedUser()
+        && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(collectionId)
+        && isValidCollection(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(collectionId)
+        && isValidCollection(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().locked == existing().locked
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['lastViewedAt', 'updatedAt']) ||
+          (!existing().locked && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['drawingIds', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['drawingIds', 'lastViewedAt', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['trashed', 'trashedAt', 'updatedAt'])
+          ))
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(collectionId)
+        && existing().ownerId == request.auth.uid
+        && !existing().locked;
+    }
+
+    match /tags/{tagId} {
+      allow get: if isVerifiedUser()
+        && isValidId(tagId)
+        && existing().ownerId == request.auth.uid;
+
+      allow list: if isVerifiedUser()
+        && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(tagId)
+        && isValidTag(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(tagId)
+        && isValidTag(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['lastViewedAt', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['trashed', 'trashedAt', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(tagId)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    match /archiveMeta/{ownerId} {
+      allow get: if isVerifiedUser()
+        && isValidId(ownerId)
+        && ownerId == request.auth.uid
+        && (resource == null || existing().ownerId == request.auth.uid);
+
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(ownerId)
+        && ownerId == request.auth.uid
+        && isValidArchiveMeta(incoming(), ownerId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(ownerId)
+        && ownerId == request.auth.uid
+        && isValidArchiveMeta(incoming(), ownerId)
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['totalImages', 'totalBytes', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['r2PublicBaseUrl', 'useCfTransform', 'workerUploadUrl', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['totalImages', 'totalBytes', 'r2PublicBaseUrl', 'useCfTransform', 'workerUploadUrl', 'updatedAt'])
+        );
+
+      allow delete: if false;
+    }
+  }
+}

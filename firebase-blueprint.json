@@ -1,0 +1,252 @@
+{
+  "entities": {
+    "Drawing": {
+      "title": "Drawing",
+      "description": "Archival drawing record with flat R2 key, preserved IRL directory path and special-character filename, perceptual hash, tags, and trash state.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "r2Key": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "originalPath": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "originalFilename": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "directoryPath": {
+          "type": "string",
+          "maxLength": 800
+        },
+        "sizeBytes": {
+          "type": "number"
+        },
+        "width": {
+          "type": "number"
+        },
+        "height": {
+          "type": "number"
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "dHash": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "tagIds": {
+          "type": "array",
+          "description": "Bounded list of applied tag IDs (max 100)."
+        },
+        "trashed": {
+          "type": "boolean"
+        },
+        "trashedAt": {
+          "type": "number"
+        },
+        "aiAnalyzed": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "r2Key",
+        "originalPath",
+        "originalFilename",
+        "directoryPath",
+        "sizeBytes",
+        "width",
+        "height",
+        "mimeType",
+        "dHash",
+        "tagIds",
+        "trashed",
+        "trashedAt",
+        "aiAnalyzed",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ArchiveCollection": {
+      "title": "ArchiveCollection",
+      "description": "Flat user-ordered drawing sequence or the locked original directory-preserving collection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "drawingIds": {
+          "type": "array",
+          "description": "Ordered list of drawing IDs (max 5000)."
+        },
+        "locked": {
+          "type": "boolean"
+        },
+        "isAiSuggested": {
+          "type": "boolean"
+        },
+        "trashed": {
+          "type": "boolean"
+        },
+        "trashedAt": {
+          "type": "number"
+        },
+        "lastViewedAt": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "drawingIds",
+        "locked",
+        "isAiSuggested",
+        "trashed",
+        "trashedAt",
+        "lastViewedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ArchiveTag": {
+      "title": "ArchiveTag",
+      "description": "Named tag applied across drawings, sortable by last viewed and trashable.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "trashed": {
+          "type": "boolean"
+        },
+        "trashedAt": {
+          "type": "number"
+        },
+        "lastViewedAt": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "trashed",
+        "trashedAt",
+        "lastViewedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ArchiveMeta": {
+      "title": "ArchiveMeta",
+      "description": "Owner-scoped archive configuration, Cloudflare R2 settings, and aggregate byte/count totals.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "totalImages": {
+          "type": "number"
+        },
+        "totalBytes": {
+          "type": "number"
+        },
+        "r2PublicBaseUrl": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "useCfTransform": {
+          "type": "boolean"
+        },
+        "workerUploadUrl": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "totalImages",
+        "totalBytes",
+        "r2PublicBaseUrl",
+        "useCfTransform",
+        "workerUploadUrl",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/drawings/{drawingId}": {
+      "schema": { "$ref": "#/entities/Drawing" },
+      "description": "Private owner drawing metadata documents."
+    },
+    "/collections/{collectionId}": {
+      "schema": { "$ref": "#/entities/ArchiveCollection" },
+      "description": "Flat user drawing sequences and the locked original directory collection."
+    },
+    "/tags/{tagId}": {
+      "schema": { "$ref": "#/entities/ArchiveTag" },
+      "description": "User and automated drawing tags (including duplicate)."
+    },
+    "/archiveMeta/{ownerId}": {
+      "schema": { "$ref": "#/entities/ArchiveMeta" },
+      "description": "Per-owner archive storage counters and Cloudflare R2 configuration."
+    }
+  }
+}
