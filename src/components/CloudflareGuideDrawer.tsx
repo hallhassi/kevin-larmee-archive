@@ -131,10 +131,10 @@ export function CloudflareGuideDrawer({
                 </li>
                 <li>
                   <strong className="text-[var(--fg)]">Image Transformations Free Tier:</strong>{' '}
-                  5,000 unique transformations/month with a hard stop (never auto-bills). By using
-                  one canonical URL (<code>/cdn-cgi/image/format=auto,width=500,onerror=redirect/</code>)
-                  and generating 150px thumbs locally in IndexedDB, 1,500 drawings consume only 1,500
-                  unique transforms.
+                  5,000 unique transformations/month with a hard stop (never auto-bills). Using
+                  <code>format=auto,width=300</code> for grid thumbnails and{' '}
+                  <code>format=auto,width=3000</code> for bottom view stays under the 5,000/month
+                  free cap (3,000 transforms for 1,500 drawings) and caches locally in IndexedDB.
                 </li>
                 <li>
                   <strong className="text-[var(--fg)]">R2 Custom Metadata:</strong> Flattened
@@ -149,7 +149,7 @@ export function CloudflareGuideDrawer({
               <li>Create a Cloudflare account and enable R2 (payment card required to activate, $0 billed inside free tier).</li>
               <li>Create a Standard R2 bucket named <code>drawing-archive</code>.</li>
               <li>Connect a custom domain (e.g. <code>https://img.yourdomain.com</code>) under Bucket Settings → Custom Domains, and enable <strong>Cloudflare Images → Transformations</strong> on that zone (Free plan).</li>
-              <li>Configure CORS on the R2 bucket to allow <code>GET</code> from your GitHub Pages / localhost origin so the Web Worker can build IndexedDB thumbnails.</li>
+              <li>Configure CORS on the R2 bucket to allow <code>GET</code> from your GitHub Pages / localhost origin so the Web Worker can cache thumbnails.</li>
             </ol>
 
             <form onSubmit={handleSave} className="space-y-3 pt-2 border-t border-[var(--border)]">
@@ -171,7 +171,7 @@ export function CloudflareGuideDrawer({
                   onChange={(e) => setUseCfTransform(e.target.checked)}
                 />
                 <span>
-                  Use Cloudflare <code>/cdn-cgi/image/format=auto,width=500,onerror=redirect/</code>
+                  Use Cloudflare <code>format=auto</code> transforms (<code>width=300</code> thumbs, <code>width=3000</code> bottom view)
                 </span>
               </label>
 

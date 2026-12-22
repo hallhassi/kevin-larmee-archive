@@ -63,7 +63,7 @@ export interface PermanentlyDeletedRecord {
 
 export type ViewLevel = 'top' | 'middle' | 'bottom';
 
-export type CategoryKind = 'all' | 'trash' | 'collection' | 'tag';
+export type CategoryKind = 'trash' | 'collection' | 'tag';
 
 export interface CategoryRef {
   kind: CategoryKind;

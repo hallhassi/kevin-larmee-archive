@@ -104,7 +104,7 @@ export function TaggingOverlay({
                   key={`${slot}_${tag.id}`}
                   type="button"
                   onClick={() => onToggleTag(tag.id)}
-                  className={`flex items-center justify-between gap-3 px-2 py-1.5 text-left cursor-pointer transition-colors ${
+                  className={`flex items-center justify-between gap-3 px-2 py-1.5 text-left cursor-pointer ${
                     isActive
                       ? 'text-sm font-semibold text-[var(--fg)] bg-[var(--surface)] outline-current'
                       : 'text-xs text-[var(--muted)] hover:text-[var(--fg)]'

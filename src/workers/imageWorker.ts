@@ -80,12 +80,30 @@ async function renderContainedBlob(
 self.onmessage = async (event: MessageEvent<WorkerProcessRequest>) => {
   const { jobId, mode, blob, thumbMaxPx, previewMaxWidth } = event.data;
   try {
-    const bitmap = await createImageBitmap(blob);
-    const width = bitmap.width;
-    const height = bitmap.height;
-    const dHash = computeDHash(bitmap);
-
     if (mode === 'thumbFromPreview') {
+      let bitmap: ImageBitmap;
+      if (blob.size > 450_000) {
+        try {
+          bitmap = await createImageBitmap(blob, {
+            resizeWidth: previewMaxWidth,
+            resizeQuality: 'high',
+          });
+        } catch {
+          bitmap = await createImageBitmap(blob);
+        }
+      } else {
+        bitmap = await createImageBitmap(blob);
+      }
+
+      const width = bitmap.width;
+      const height = bitmap.height;
+      const dHash = computeDHash(bitmap);
+      const previewScale = Math.min(1, previewMaxWidth / width);
+      const previewH = Math.max(1, Math.round(height * previewScale));
+      const preview500Blob =
+        blob.size > 450_000 || width > previewMaxWidth
+          ? await renderContainedBlob(bitmap, previewMaxWidth, previewH, 0.86)
+          : blob;
       const thumbBlob = await renderContainedBlob(bitmap, thumbMaxPx, thumbMaxPx, 0.8);
       bitmap.close();
       const response: WorkerProcessResponse = {
@@ -95,10 +113,16 @@ self.onmessage = async (event: MessageEvent<WorkerProcessRequest>) => {
         width,
         height,
         thumbBlob,
+        preview500Blob,
       };
       self.postMessage(response);
       return;
     }
+
+    const bitmap = await createImageBitmap(blob);
+    const width = bitmap.width;
+    const height = bitmap.height;
+    const dHash = computeDHash(bitmap);
 
     // Ingest mode: compute SHA-256, build width=500 preview, then build 150px thumb from preview
     const buffer = await blob.arrayBuffer();

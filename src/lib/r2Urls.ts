@@ -13,17 +13,29 @@ export function buildSafeR2Key(sha256Prefix: string, originalFilename: string): 
 }
 
 /**
- * Single canonical Cloudflare Image Transformation URL:
- * /cdn-cgi/image/format=auto,width=500,onerror=redirect/<r2Key>
- * Ensures 1 unique transform per drawing (1,500 < 5,000/month free hard cap)
- * and redirects cleanly to the original on 9422 limit instead of breaking.
+ * Grid thumbnail Cloudflare Image Transformation URL:
+ * /cdn-cgi/image/format=auto,width=300,onerror=redirect/<r2Key>
+ */
+export function getThumbUrl(drawing: Pick<Drawing, 'r2Key'>, meta: ArchiveMeta | null): string | null {
+  if (!meta?.r2PublicBaseUrl || !drawing.r2Key) return null;
+  const base = trimTrailingSlash(meta.r2PublicBaseUrl.trim());
+  const cleanKey = drawing.r2Key.replace(/^\/+/, '');
+  if (meta.useCfTransform) {
+    return `${base}/cdn-cgi/image/format=auto,width=300,onerror=redirect/${cleanKey}`;
+  }
+  return `${base}/${cleanKey}`;
+}
+
+/**
+ * Bottom View high-resolution Cloudflare Image Transformation URL:
+ * /cdn-cgi/image/format=auto,width=3000,onerror=redirect/<r2Key>
  */
 export function getPreview500Url(drawing: Pick<Drawing, 'r2Key'>, meta: ArchiveMeta | null): string | null {
   if (!meta?.r2PublicBaseUrl || !drawing.r2Key) return null;
   const base = trimTrailingSlash(meta.r2PublicBaseUrl.trim());
   const cleanKey = drawing.r2Key.replace(/^\/+/, '');
   if (meta.useCfTransform) {
-    return `${base}/cdn-cgi/image/format=auto,width=500,onerror=redirect/${cleanKey}`;
+    return `${base}/cdn-cgi/image/format=auto,width=3000,onerror=redirect/${cleanKey}`;
   }
   return `${base}/${cleanKey}`;
 }

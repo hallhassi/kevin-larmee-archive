@@ -13,6 +13,7 @@ export interface CachedBlobEntry {
   blob: Blob;
   width: number;
   height: number;
+  targetWidth?: number;
   dHash?: string;
   cachedAt: number;
 }

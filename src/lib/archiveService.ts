@@ -221,6 +221,44 @@ export async function createDrawingDoc(drawing: Omit<Drawing, 'createdAtMs' | 'u
   }
 }
 
+export async function createDrawingDocsBatch(
+  drawingsList: Array<Omit<Drawing, 'createdAtMs' | 'updatedAtMs'>>,
+  onProgress?: (written: number, total: number) => void,
+): Promise<void> {
+  if (drawingsList.length === 0) return;
+  try {
+    const CHUNK = 400;
+    for (let i = 0; i < drawingsList.length; i += CHUNK) {
+      const slice = drawingsList.slice(i, i + CHUNK);
+      const batch = writeBatch(db);
+      for (const drawing of slice) {
+        batch.set(doc(db, 'drawings', drawing.id), {
+          ownerId: drawing.ownerId,
+          r2Key: drawing.r2Key.slice(0, 300),
+          originalPath: drawing.originalPath.slice(0, 1000),
+          originalFilename: drawing.originalFilename.slice(0, 400),
+          directoryPath: drawing.directoryPath.slice(0, 800),
+          sizeBytes: Math.max(0, Math.round(drawing.sizeBytes)),
+          width: Math.max(0, Math.round(drawing.width)),
+          height: Math.max(0, Math.round(drawing.height)),
+          mimeType: drawing.mimeType.slice(0, 120),
+          dHash: drawing.dHash.slice(0, 64),
+          tagIds: drawing.tagIds.slice(0, 100),
+          trashed: Boolean(drawing.trashed),
+          trashedAt: Math.max(0, Math.round(drawing.trashedAt)),
+          aiAnalyzed: Boolean(drawing.aiAnalyzed),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      onProgress?.(Math.min(drawingsList.length, i + slice.length), drawingsList.length);
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, 'drawings');
+  }
+}
+
 export async function updateDrawingTags(drawingId: string, tagIds: string[], aiAnalyzed?: boolean): Promise<void> {
   const path = `drawings/${drawingId}`;
   try {

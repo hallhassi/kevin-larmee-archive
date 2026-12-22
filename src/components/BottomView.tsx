@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { getLocalOriginalBlob, getPreview500Blob } from '../lib/idbCache';
+import { getLocalOriginalBlob } from '../lib/idbCache';
 import { getOriginalR2Url, getPreview500Url } from '../lib/r2Urls';
+import {
+  cacheMemoryPreview500Blob,
+  getMemoryPreview500Url,
+  resolvePreview500Blob,
+} from '../lib/workerClient';
 import { formatBytes, formatDateShort } from '../lib/formatters';
 import type { ArchiveMeta, ArchiveTag, Drawing } from '../types/archive';
 
@@ -10,6 +15,7 @@ interface BottomViewProps {
   total: number;
   tags: ArchiveTag[];
   meta: ArchiveMeta | null;
+  header?: React.ReactNode;
   onNavigate: (delta: -1 | 1) => void;
   onRemoveTag: (drawingId: string, tagId: string) => void;
 }
@@ -20,53 +26,67 @@ export function BottomView({
   total,
   tags,
   meta,
+  header,
   onNavigate,
   onRemoveTag,
 }: BottomViewProps) {
-  const [previewSrc, setPreviewSrc] = useState<string | null>(null);
-  const [originalHref, setOriginalHref] = useState<string | null>(null);
+  const [previewSrc, setPreviewSrc] = useState<string | null>(() =>
+    drawing ? getMemoryPreview500Url(drawing.id) : null,
+  );
+  const [originalHref, setOriginalHref] = useState<string | null>(() =>
+    drawing ? getOriginalR2Url(drawing, meta) : null,
+  );
   const touchStart = useRef<{ x: number; y: number; time: number } | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
-  // Scroll back to top of image stage when changing drawing
+  // Instant scroll back to top of image stage when changing drawing
   useEffect(() => {
-    scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0;
+    }
   }, [drawing?.id]);
 
-  // Load format=auto,width=500 preview (or cached local 500px blob) + original link with strict URL.revokeObjectURL
+  // Load 1280px preview from memory LRU -> IndexedDB -> Worker-cached fetch (never showing 150px thumb first)
   useEffect(() => {
     let active = true;
-    let previewObjectUrl: string | null = null;
     let origObjectUrl: string | null = null;
+    const controller = new AbortController();
 
-    setPreviewSrc(null);
-    setOriginalHref(null);
+    if (!drawing) {
+      setPreviewSrc(null);
+      setOriginalHref(null);
+      return;
+    }
 
-    if (!drawing) return;
+    const r2Preview = getPreview500Url(drawing, meta);
+    const r2Original = getOriginalR2Url(drawing, meta);
+    if (r2Original) {
+      setOriginalHref(r2Original);
+    } else {
+      setOriginalHref(null);
+    }
+
+    const memPreview = getMemoryPreview500Url(drawing.id);
+    setPreviewSrc(memPreview);
 
     const load = async () => {
-      const r2Preview = getPreview500Url(drawing, meta);
-      const r2Original = getOriginalR2Url(drawing, meta);
-
-      const local500 = await getPreview500Blob(drawing.id);
-      if (!active) return;
-      if (local500?.blob) {
-        previewObjectUrl = URL.createObjectURL(local500.blob);
-        setPreviewSrc(previewObjectUrl);
-      } else if (r2Preview) {
-        setPreviewSrc(r2Preview);
+      if (!memPreview) {
+        const blob = await resolvePreview500Blob(drawing.id, r2Preview, controller.signal);
+        if (!active || controller.signal.aborted) return;
+        if (blob) {
+          const url = cacheMemoryPreview500Blob(drawing.id, blob);
+          setPreviewSrc(url);
+        } else if (r2Preview) {
+          setPreviewSrc(r2Preview);
+        }
       }
 
-      if (r2Original) {
-        setOriginalHref(r2Original);
-      } else {
-        const localOrig = await getLocalOriginalBlob(drawing.id);
+      if (!r2Original) {
+        const localOrig = await getLocalOriginalBlob(drawing.id).catch(() => undefined);
         if (!active) return;
         if (localOrig?.blob) {
           origObjectUrl = URL.createObjectURL(localOrig.blob);
           setOriginalHref(origObjectUrl);
-        } else if (previewObjectUrl) {
-          setOriginalHref(previewObjectUrl);
         }
       }
     };
@@ -75,10 +95,10 @@ export function BottomView({
 
     return () => {
       active = false;
-      if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+      controller.abort();
       if (origObjectUrl) URL.revokeObjectURL(origObjectUrl);
     };
-  }, [drawing, meta]);
+  }, [drawing?.id, drawing?.r2Key, meta?.r2PublicBaseUrl, meta?.useCfTransform]);
 
   if (!drawing) {
     return (
@@ -123,23 +143,19 @@ export function BottomView({
       onTouchEnd={handleTouchEnd}
       className="flex-1 overflow-y-auto bg-[var(--bg)] text-[var(--fg)]"
     >
-      {/* Full-viewport centered image stage: never shrunk to accommodate metadata */}
-      <div className="min-h-[calc(100vh-44px)] w-full flex items-center justify-center p-6">
-        <div className="outline-current inline-flex items-center justify-center max-w-full">
-          {previewSrc ? (
+      {/* Full-viewport centered image stage (exact 100vh with floating controls; zero loading placeholder) */}
+      <div className="min-h-screen w-full flex items-center justify-center p-6">
+        {previewSrc && (
+          <div className="outline-current inline-flex items-center justify-center max-w-full">
             <img
               src={previewSrc}
               alt={drawing.originalFilename}
               draggable={false}
               referrerPolicy="no-referrer"
-              className="max-w-[92vw] max-h-[84vh] w-auto h-auto object-contain block"
+              className="max-w-[92vw] max-h-[86vh] w-auto h-auto object-contain block"
             />
-          ) : (
-            <div className="w-[320px] h-[320px] bg-[var(--surface)] flex items-center justify-center text-xs text-[var(--muted)]">
-              loading preview…
-            </div>
-          )}
-        </div>
+          </div>
+        )}
       </div>
 
       {/* Below-the-fold compact archival metadata */}
@@ -183,7 +199,7 @@ export function BottomView({
                 type="button"
                 onClick={() => onRemoveTag(drawing.id, tag.id)}
                 title={`Remove tag "${tag.name}"`}
-                className="text-[var(--fg)] hover:line-through cursor-pointer transition-opacity"
+                className="text-[var(--fg)] hover:line-through cursor-pointer"
               >
                 {tag.name} ×
               </button>

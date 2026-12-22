@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Plus } from 'lucide-react';
 import { ThumbTile } from './ThumbTile';
-import { getPreview500Url } from '../lib/r2Urls';
+import { getThumbUrl } from '../lib/r2Urls';
 import { pickRandomCoverId } from '../lib/formatters';
 import type {
   ArchiveCollection,
@@ -14,7 +15,7 @@ import type {
 
 export interface MiddleRenderItem {
   key: string;
-  itemType: 'drawing' | 'collection' | 'tag';
+  itemType: 'drawing' | 'collection' | 'tag' | 'create-collection' | 'create-tag';
   id: string;
   drawing?: Drawing;
   collection?: ArchiveCollection;
@@ -22,71 +23,85 @@ export interface MiddleRenderItem {
   directoryPath?: string;
   coverDrawingId?: string | null;
   label?: string;
+  count?: number;
 }
 
 interface MiddleViewProps {
+  isTopLevel?: boolean;
   activeCategory: CategoryRef;
-  categoryTitle: string;
   isLockedOriginal: boolean;
   items: MiddleRenderItem[];
   allDrawings: Drawing[];
   meta: ArchiveMeta | null;
   coverSeed: number;
-  pageIndex: number;
-  pageSize: number;
   currentIndex: number; // -1 means 'before' first item sentinel
   selectedKeys: Set<string>;
   permanentlyDeleted: PermanentlyDeletedRecord[];
   showCreateModal: boolean;
-  onPageChange: (page: number) => void;
-  onPageSizeChange: (size: number) => void;
+  initialCreateKind: 'collection' | 'tag';
   onScrollCurrentIndex: (index: number) => void;
   onClickItem: (index: number, e: React.MouseEvent) => void;
+  onDoubleClickItem: (index: number) => void;
   onLongHoldItem: (index: number) => void;
-  onReshuffleAll?: () => void;
+  onClearSelection: () => void;
   onEmptyTrash?: () => void;
   onPrunePermanentlyDeleted: (id: string) => void;
   onCommitMiddleCreate: (kind: 'collection' | 'tag', name: string) => void;
   onCancelMiddleCreate: () => void;
   registerScrollToIndex: (fn: (index: number) => void) => void;
   registerMeasureCols: (fn: () => number) => void;
+  registerStepRow: (
+    fn: (
+      fromIndex: number,
+      delta: -1 | 1,
+      desiredColX: number | null,
+    ) => { nextIndex: number; colX: number | null },
+  ) => void;
 }
 
+const INITIAL_VISIBLE = 120;
+const VISIBLE_CHUNK = 120;
+
 export function MiddleView({
+  isTopLevel = false,
   activeCategory,
-  categoryTitle,
   isLockedOriginal,
   items,
   allDrawings,
   meta,
   coverSeed,
-  pageIndex,
-  pageSize,
   currentIndex,
   selectedKeys,
   permanentlyDeleted,
   showCreateModal,
-  onPageChange,
-  onPageSizeChange,
+  initialCreateKind,
   onScrollCurrentIndex,
   onClickItem,
+  onDoubleClickItem,
   onLongHoldItem,
-  onReshuffleAll,
+  onClearSelection,
   onEmptyTrash,
   onPrunePermanentlyDeleted,
   onCommitMiddleCreate,
   onCancelMiddleCreate,
   registerScrollToIndex,
   registerMeasureCols,
+  registerStepRow,
 }: MiddleViewProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const gridRef = useRef<HTMLDivElement | null>(null);
   const tileRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const loadMoreRef = useRef<HTMLDivElement | null>(null);
   const suppressScrollUntil = useRef<number>(0);
 
-  // Middle view 'n' create popup state
-  const [createKind, setCreateKind] = useState<'collection' | 'tag'>('collection');
+  // Progressive infinite scroll window (pairs with ThumbTile bidirectional IO unmounting so RAM stays flat)
+  const [visibleCount, setVisibleCount] = useState<number>(() =>
+    Math.max(INITIAL_VISIBLE, currentIndex + 80),
+  );
+
+  // Middle view create popup state
+  const [createKind, setCreateKind] = useState<'collection' | 'tag'>(initialCreateKind);
   const createInputRef = useRef<HTMLDivElement | null>(null);
 
   // Confirm empty trash inline (no window.confirm)
@@ -99,58 +114,224 @@ export function MiddleView({
 
   const drawingById = useMemo(() => new Map(allDrawings.map((d) => [d.id, d])), [allDrawings]);
 
-  const totalPages = Math.max(1, Math.ceil(items.length / pageSize));
-  const safePage = Math.min(pageIndex, totalPages - 1);
-  const pageStart = safePage * pageSize;
-  const pageItems = useMemo(
-    () => items.slice(pageStart, pageStart + pageSize),
-    [items, pageStart, pageSize],
+  // Reset visible window when switching categories or top/middle view, keeping currentIndex always mounted
+  useEffect(() => {
+    setVisibleCount(Math.max(INITIAL_VISIBLE, currentIndex + 80));
+    setConfirmEmpty(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isTopLevel, activeCategory.kind, activeCategory.id]);
+
+  // Ensure keyboard navigation or returning from Bottom View always has the target item rendered
+  useEffect(() => {
+    if (currentIndex + 60 > visibleCount) {
+      setVisibleCount(Math.min(items.length, currentIndex + VISIBLE_CHUNK));
+    }
+  }, [currentIndex, visibleCount, items.length]);
+
+  // Infinite scroll IntersectionObserver at bottom of rendered window
+  useEffect(() => {
+    const sentinel = loadMoreRef.current;
+    const root = scrollRef.current;
+    if (!sentinel || !root || visibleCount >= items.length) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            setVisibleCount((prev) => Math.min(items.length, prev + VISIBLE_CHUNK));
+            break;
+          }
+        }
+      },
+      { root, rootMargin: '600px' },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [visibleCount, items.length]);
+
+  const visibleItems = useMemo(
+    () => items.slice(0, visibleCount),
+    [items, visibleCount],
   );
 
-  // Autofocus contenteditable in Middle View 'n' popup
+  // Sync modal kind & autofocus contenteditable when create modal opens
   useEffect(() => {
-    if (showCreateModal && createInputRef.current) {
-      createInputRef.current.textContent = '';
-      createInputRef.current.focus();
+    if (showCreateModal) {
+      setCreateKind(initialCreateKind);
+      if (createInputRef.current) {
+        createInputRef.current.textContent = '';
+        createInputRef.current.focus();
+      }
     }
-  }, [showCreateModal]);
+  }, [showCreateModal, initialCreateKind]);
 
-  // Reset confirmEmpty when leaving trash
-  useEffect(() => {
-    setConfirmEmpty(false);
-  }, [activeCategory]);
-
-  // Measure columns per row dynamically for u/i row nav
+  // Measure columns per row dynamically for fallback
   useEffect(() => {
     registerMeasureCols(() => {
       const container = gridRef.current;
       if (!container) return 4;
       const w = container.clientWidth;
-      // 150px thumb + 16px gap = 166px
       return Math.max(1, Math.floor((w + 16) / 166));
     });
   }, [registerMeasureCols]);
 
-  // Register programmatic scroll-to-index (including -1 sentinel)
+  // Visual DOM-aware row stepping for u/i so column alignment is strictly maintained across uneven/grouped rows
   useEffect(() => {
-    registerScrollToIndex((globalIndex: number) => {
+    registerStepRow((fromIndex, delta, desiredColX) => {
+      const rows: Array<{ midY: number; tiles: Array<{ idx: number; midX: number }> }> = [];
+      const entries = Array.from(tileRefs.current.entries()).sort((a, b) => a[0] - b[0]);
+
+      for (const [idx, el] of entries) {
+        const r = el.getBoundingClientRect();
+        const midY = r.top + r.height / 2;
+        const midX = r.left + r.width / 2;
+        const existingRow = rows.find((row) => Math.abs(row.midY - midY) < 40);
+        if (existingRow) {
+          existingRow.tiles.push({ idx, midX });
+        } else {
+          rows.push({ midY, tiles: [{ idx, midX }] });
+        }
+      }
+
+      rows.sort((a, b) => a.midY - b.midY);
+      for (const row of rows) {
+        row.tiles.sort((a, b) => a.midX - b.midX);
+      }
+
+      if (rows.length === 0) {
+        return { nextIndex: fromIndex, colX: desiredColX };
+      }
+
+      if (fromIndex === -1) {
+        if (delta < 0) return { nextIndex: -1, colX: desiredColX };
+        const firstRow = rows[0];
+        if (desiredColX !== null) {
+          const best = firstRow.tiles.reduce((b, cand) =>
+            Math.abs(cand.midX - desiredColX) < Math.abs(b.midX - desiredColX) ? cand : b,
+          );
+          return { nextIndex: best.idx, colX: desiredColX };
+        }
+        return { nextIndex: firstRow.tiles[0].idx, colX: firstRow.tiles[0].midX };
+      }
+
+      let curRowIdx = -1;
+      let curTile: { idx: number; midX: number } | null = null;
+      for (let r = 0; r < rows.length; r++) {
+        const hit = rows[r].tiles.find((t) => t.idx === fromIndex);
+        if (hit) {
+          curRowIdx = r;
+          curTile = hit;
+          break;
+        }
+      }
+
+      if (curRowIdx === -1 || !curTile) {
+        const container = gridRef.current;
+        const fallbackCols = container ? Math.max(1, Math.floor((container.clientWidth + 16) / 166)) : 4;
+        return { nextIndex: fromIndex + delta * fallbackCols, colX: desiredColX };
+      }
+
+      const targetX = desiredColX ?? curTile.midX;
+      const nextRowIdx = curRowIdx + delta;
+
+      if (nextRowIdx < 0) {
+        return { nextIndex: -1, colX: targetX };
+      }
+
+      if (nextRowIdx >= rows.length) {
+        // Expand infinite scroll if more items exist below
+        if (visibleCount < items.length) {
+          return { nextIndex: Math.min(items.length - 1, visibleCount), colX: targetX };
+        }
+        return { nextIndex: fromIndex, colX: targetX };
+      }
+
+      const targetRow = rows[nextRowIdx];
+      const best = targetRow.tiles.reduce((b, cand) =>
+        Math.abs(cand.midX - targetX) < Math.abs(b.midX - targetX) ? cand : b,
+      );
+      return { nextIndex: best.idx, colX: targetX };
+    });
+  }, [registerStepRow, visibleCount, items.length]);
+
+  // Tracks the visual row currently locked for horizontal (j/k) navigation without vertical scroll
+  const activeRowIndicesRef = useRef<number[] | null>(null);
+
+  const scrollToIndexInstant = useCallback(
+    (globalIndex: number, mode: 'return' | 'navigate' = 'navigate') => {
       const container = scrollRef.current;
       if (!container) return;
-      const targetEl =
-        globalIndex === -1 ? sentinelRef.current : tileRefs.current.get(globalIndex);
-      if (!targetEl) return;
-      suppressScrollUntil.current = Date.now() + 260;
       const cRect = container.getBoundingClientRect();
-      const tRect = targetEl.getBoundingClientRect();
-      const targetTop =
-        container.scrollTop + (tRect.top - cRect.top) - cRect.height / 2 + tRect.height / 2;
-      container.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
-    });
-  }, [registerScrollToIndex, pageStart, pageItems.length]);
 
-  // Scroll-driven current detection:
-  // Vertical center determines which row is centered; fine scroll progress within the row
-  // modulates which column in that row is current, and scrolling above row 0 lands on -1 sentinel.
+      if (globalIndex === -1) {
+        activeRowIndicesRef.current = null;
+        const sEl = sentinelRef.current;
+        if (!sEl) return;
+        suppressScrollUntil.current = Date.now() + 160;
+        const sRect = sEl.getBoundingClientRect();
+        const targetTop =
+          container.scrollTop + (sRect.top - cRect.top) - cRect.height / 2 + sRect.height / 2;
+        container.scrollTop = Math.max(0, targetTop);
+        return;
+      }
+
+      const targetEl = tileRefs.current.get(globalIndex);
+      if (!targetEl) return;
+
+      const tRect = targetEl.getBoundingClientRect();
+      const tMidY = tRect.top + tRect.height / 2;
+
+      const rowIndices: number[] = [];
+      let rowTop = tRect.top;
+      let rowBottom = tRect.bottom;
+      const entries = Array.from(tileRefs.current.entries()).sort((a, b) => a[0] - b[0]);
+      for (const [idx, el] of entries) {
+        const r = el.getBoundingClientRect();
+        const midY = r.top + r.height / 2;
+        if (Math.abs(midY - tMidY) < 40) {
+          rowIndices.push(idx);
+          rowTop = Math.min(rowTop, r.top);
+          rowBottom = Math.max(rowBottom, r.bottom);
+        }
+      }
+
+      // Staying within the same row during j/k navigation: keep vertical scroll constant
+      if (mode === 'navigate' && activeRowIndicesRef.current?.includes(globalIndex)) {
+        return;
+      }
+
+      activeRowIndicesRef.current = rowIndices;
+      suppressScrollUntil.current = Date.now() + 160;
+
+      if (mode === 'return') {
+        const colPos = Math.max(0, rowIndices.indexOf(globalIndex));
+        const rowLen = Math.max(1, rowIndices.length);
+        const rowHeight = Math.max(1, rowBottom - rowTop);
+        const targetFrac = (colPos + 0.5) / rowLen;
+        const targetTop =
+          container.scrollTop + (rowTop - cRect.top) + targetFrac * rowHeight - cRect.height / 2;
+        container.scrollTop = Math.max(0, targetTop);
+      } else {
+        const rowMidY = (rowTop + rowBottom) / 2;
+        const targetTop = container.scrollTop + (rowMidY - cRect.top) - cRect.height / 2;
+        container.scrollTop = Math.max(0, targetTop);
+      }
+    },
+    [],
+  );
+
+  // Register programmatic scroll-to-index (including -1 sentinel)
+  useEffect(() => {
+    registerScrollToIndex((idx: number) => scrollToIndexInstant(idx, 'navigate'));
+  }, [registerScrollToIndex, scrollToIndexInstant, visibleItems.length]);
+
+  // Synchronously position scroll on mount (e.g., returning from Bottom View) to exact current image
+  const initialMountIndexRef = useRef(currentIndex);
+  useLayoutEffect(() => {
+    scrollToIndexInstant(initialMountIndexRef.current, 'return');
+  }, [scrollToIndexInstant]);
+
+  // Scroll-driven current detection
   useEffect(() => {
     const container = scrollRef.current;
     if (!container) return;
@@ -164,17 +345,17 @@ export function MiddleView({
         const cRect = container.getBoundingClientRect();
         const centerY = cRect.top + cRect.height / 2;
 
-        // Check pre-first sentinel first (only on page 0)
-        if (safePage === 0 && sentinelRef.current) {
+        // Check discrete pre-first deselection/prepending zone
+        if (sentinelRef.current) {
           const sRect = sentinelRef.current.getBoundingClientRect();
           const sMid = sRect.top + sRect.height / 2;
           if (centerY <= sMid + 28) {
+            activeRowIndicesRef.current = null;
             if (currentIndex !== -1) onScrollCurrentIndex(-1);
             return;
           }
         }
 
-        // Group mounted tiles on this page into visual rows by their Y center
         const rows: Array<{ top: number; bottom: number; midY: number; indices: number[] }> = [];
         const entries = Array.from(tileRefs.current.entries()).sort((a, b) => a[0] - b[0]);
 
@@ -193,7 +374,6 @@ export function MiddleView({
 
         if (rows.length === 0) return;
 
-        // Find the row closest to vertical center
         let closestRow = rows[0];
         let bestRowDist = Math.abs(rows[0].midY - centerY);
         for (const row of rows) {
@@ -204,7 +384,8 @@ export function MiddleView({
           }
         }
 
-        // Scroll position within that row's vertical band selects the column within the row
+        activeRowIndicesRef.current = closestRow.indices;
+
         const rowHeight = Math.max(1, closestRow.bottom - closestRow.top);
         const progress = Math.min(0.999, Math.max(0, (centerY - closestRow.top) / rowHeight));
         const colIdx = Math.floor(progress * closestRow.indices.length);
@@ -221,7 +402,7 @@ export function MiddleView({
       container.removeEventListener('scroll', handleScroll);
       if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [currentIndex, safePage, onScrollCurrentIndex]);
+  }, [currentIndex, onScrollCurrentIndex]);
 
   const setTileEl = (globalIdx: number) => (el: HTMLDivElement | null) => {
     if (el) tileRefs.current.set(globalIdx, el);
@@ -271,10 +452,32 @@ export function MiddleView({
             ? 'outline-selected'
             : '';
 
+    // Grey selection-style '+' tile at the end of collections & tags
+    if (item.itemType === 'create-collection' || item.itemType === 'create-tag') {
+      return (
+        <div
+          key={item.key}
+          ref={setTileEl(globalIdx)}
+          onClick={(e) => {
+            e.stopPropagation();
+            onClickItem(globalIdx, e);
+          }}
+          className={`w-[150px] flex flex-col items-center cursor-pointer select-none ${outlineClass}`}
+        >
+          <div className="w-[150px] h-[150px] border border-dotted border-[var(--muted)] bg-[var(--surface)]/45 hover:bg-[var(--surface)] flex items-center justify-center text-[var(--muted)]">
+            <Plus size={26} strokeWidth={1.5} />
+          </div>
+          <div className="mt-1 w-full text-center text-xs text-[var(--muted)] truncate">
+            {item.label || 'new'}
+          </div>
+        </div>
+      );
+    }
+
     const thumbDrawingId =
       item.itemType === 'drawing' ? item.id : item.coverDrawingId ?? null;
     const thumbDrawing = thumbDrawingId ? drawingById.get(thumbDrawingId) : undefined;
-    const previewUrl = thumbDrawing ? getPreview500Url(thumbDrawing, meta) : null;
+    const thumbUrl = thumbDrawing ? getThumbUrl(thumbDrawing, meta) : null;
 
     return (
       <div
@@ -289,59 +492,147 @@ export function MiddleView({
         onPointerUp={endLongHold}
         onPointerCancel={endLongHold}
         onClick={(e) => {
+          e.stopPropagation();
           if (didLongHold.current) {
             didLongHold.current = false;
             return;
           }
           onClickItem(globalIdx, e);
         }}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          onDoubleClickItem(globalIdx);
+        }}
         className={`w-[150px] flex flex-col items-center cursor-pointer select-none ${outlineClass}`}
       >
         <ThumbTile
           drawingId={thumbDrawingId}
-          preview500Url={previewUrl}
+          preview500Url={thumbUrl}
           alt={item.label || item.drawing?.originalFilename || item.id}
-          fit="contain"
+          fit={item.itemType === 'drawing' ? 'contain' : 'cover'}
           emptyLabel={item.label || item.drawing?.originalFilename || ''}
           className="w-[150px] h-[150px]"
         />
         {item.itemType !== 'drawing' && (
           <div className="mt-1 w-full text-center text-xs truncate">
             {item.label}
-            <span className="ml-1 text-[var(--muted)]">({item.itemType})</span>
+            {typeof item.count === 'number' && (
+              <span className="ml-1 font-mono text-[10px] text-[var(--muted)]">
+                {item.count}
+              </span>
+            )}
           </div>
         )}
       </div>
     );
   };
 
-  // Partition items for Trash or Original directory grouping while preserving exact global indices
-  const isTrash = activeCategory.kind === 'trash';
+  const isTrash = !isTopLevel && activeCategory.kind === 'trash';
 
   const renderedContent = useMemo(() => {
+    if (isTopLevel) {
+      const collectionEntries: Array<{ item: MiddleRenderItem; globalIdx: number }> = [];
+      const tagEntries: Array<{ item: MiddleRenderItem; globalIdx: number }> = [];
+
+      visibleItems.forEach((item, idx) => {
+        if (item.itemType === 'collection' || item.itemType === 'create-collection') {
+          collectionEntries.push({ item, globalIdx: idx });
+        } else if (item.itemType === 'tag' || item.itemType === 'create-tag') {
+          tagEntries.push({ item, globalIdx: idx });
+        }
+      });
+
+      return (
+        <div className="space-y-8">
+          {collectionEntries.length > 0 && (
+            <section className="space-y-3">
+              <div className="text-xs font-mono text-[var(--muted)] border-b border-[var(--border)] pb-1 text-center md:text-left">
+                collections
+              </div>
+              <div className="flex flex-wrap justify-center md:justify-start gap-4">
+                {collectionEntries.map(({ item, globalIdx }) => renderTile(item, globalIdx))}
+              </div>
+            </section>
+          )}
+
+          {tagEntries.length > 0 && (
+            <section className="space-y-3">
+              <div className="text-xs font-mono text-[var(--muted)] border-b border-[var(--border)] pb-1 text-center md:text-left">
+                tags
+              </div>
+              <div className="flex flex-wrap justify-center md:justify-start gap-4">
+                {tagEntries.map(({ item, globalIdx }) => renderTile(item, globalIdx))}
+              </div>
+            </section>
+          )}
+        </div>
+      );
+    }
+
     if (isTrash) {
       const groups: Array<{ title: string; entries: Array<{ item: MiddleRenderItem; globalIdx: number }> }> = [
         { title: 'collections', entries: [] },
         { title: 'tags', entries: [] },
         { title: 'images', entries: [] },
       ];
-      pageItems.forEach((item, localIdx) => {
-        const globalIdx = pageStart + localIdx;
-        if (item.itemType === 'collection') groups[0].entries.push({ item, globalIdx });
-        else if (item.itemType === 'tag') groups[1].entries.push({ item, globalIdx });
-        else groups[2].entries.push({ item, globalIdx });
+      visibleItems.forEach((item, idx) => {
+        if (item.itemType === 'collection') groups[0].entries.push({ item, globalIdx: idx });
+        else if (item.itemType === 'tag') groups[1].entries.push({ item, globalIdx: idx });
+        else groups[2].entries.push({ item, globalIdx: idx });
       });
 
       return (
         <div className="space-y-8">
+          {items.length > 0 && onEmptyTrash && (
+            <div className="flex justify-center md:justify-end text-xs">
+              {confirmEmpty ? (
+                <span className="flex items-center gap-3 text-[var(--fg)]">
+                  <span>permanently delete all?</span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setConfirmEmpty(false);
+                      onEmptyTrash();
+                    }}
+                    className="underline font-semibold cursor-pointer"
+                  >
+                    confirm
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setConfirmEmpty(false);
+                    }}
+                    className="text-[var(--muted)] hover:underline cursor-pointer"
+                  >
+                    cancel
+                  </button>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setConfirmEmpty(true);
+                  }}
+                  className="text-[var(--muted)] hover:text-[var(--fg)] hover:underline cursor-pointer"
+                >
+                  empty trash
+                </button>
+              )}
+            </div>
+          )}
+
           {groups.map(
             (g) =>
               g.entries.length > 0 && (
                 <section key={g.title} className="space-y-3">
-                  <div className="text-xs font-mono text-[var(--muted)] border-b border-[var(--border)] pb-1">
+                  <div className="text-xs font-mono text-[var(--muted)] border-b border-[var(--border)] pb-1 text-center md:text-left">
                     {g.title} ({g.entries.length})
                   </div>
-                  <div className="flex flex-wrap gap-4">
+                  <div className="flex flex-wrap justify-center md:justify-start gap-4">
                     {g.entries.map(({ item, globalIdx }) => renderTile(item, globalIdx))}
                   </div>
                 </section>
@@ -353,14 +644,14 @@ export function MiddleView({
 
     if (isLockedOriginal) {
       const dirGroups: Array<{ dir: string; entries: Array<{ item: MiddleRenderItem; globalIdx: number }> }> = [];
-      pageItems.forEach((item, localIdx) => {
-        const globalIdx = pageStart + localIdx;
+
+      visibleItems.forEach((item, idx) => {
         const dir = item.directoryPath || '/';
         const last = dirGroups[dirGroups.length - 1];
         if (last && last.dir === dir) {
-          last.entries.push({ item, globalIdx });
+          last.entries.push({ item, globalIdx: idx });
         } else {
-          dirGroups.push({ dir, entries: [{ item, globalIdx }] });
+          dirGroups.push({ dir, entries: [{ item, globalIdx: idx }] });
         }
       });
 
@@ -368,10 +659,10 @@ export function MiddleView({
         <div className="space-y-6">
           {dirGroups.map((group, gIdx) => (
             <div key={`${group.dir}_${gIdx}`} className="space-y-3">
-              <div className="text-xs font-mono text-[var(--muted)] border-b border-[var(--border)] pb-1 break-all">
+              <div className="text-xs font-mono text-[var(--muted)] border-b border-[var(--border)] pb-1 break-all text-center md:text-left">
                 {group.dir}
               </div>
-              <div className="flex flex-wrap gap-4">
+              <div className="flex flex-wrap justify-center md:justify-start gap-4">
                 {group.entries.map(({ item, globalIdx }) => renderTile(item, globalIdx))}
               </div>
             </div>
@@ -381,143 +672,52 @@ export function MiddleView({
     }
 
     return (
-      <div className="flex flex-wrap gap-4">
-        {pageItems.map((item, localIdx) => renderTile(item, pageStart + localIdx))}
+      <div className="flex flex-wrap justify-center md:justify-start gap-4">
+        {visibleItems.map((item, idx) => renderTile(item, idx))}
       </div>
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pageItems, pageStart, isTrash, isLockedOriginal, currentIndex, selectedKeys, meta, coverSeed]);
+  }, [isTopLevel, visibleItems, items.length, isTrash, isLockedOriginal, currentIndex, selectedKeys, meta, coverSeed, confirmEmpty]);
 
   return (
     <div className="flex-1 flex flex-col min-h-0 bg-[var(--bg)] text-[var(--fg)]">
-      {/* Compact minimal context strip */}
-      <div className="shrink-0 px-4 py-1.5 flex items-center justify-between gap-4 border-b border-[var(--border)] text-xs text-[var(--muted)]">
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="text-[var(--fg)] font-medium truncate">{categoryTitle}</span>
-          <span className="font-mono tabular-nums">{items.length}</span>
-          {isLockedOriginal && <span className="font-mono">locked</span>}
-          {selectedKeys.size > 1 && (
-            <span className="font-mono tabular-nums text-[var(--fg)]">
-              {selectedKeys.size} selected
-            </span>
-          )}
-        </div>
-
-        <div className="flex items-center gap-3 shrink-0">
-          {activeCategory.kind === 'all' && onReshuffleAll && (
-            <button
-              type="button"
-              onClick={onReshuffleAll}
-              className="hover:text-[var(--fg)] hover:underline cursor-pointer"
-            >
-              reshuffle
-            </button>
-          )}
-          {isTrash && onEmptyTrash && items.length > 0 && (
-            confirmEmpty ? (
-              <span className="flex items-center gap-2 text-[var(--fg)]">
-                <span>permanently delete all?</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setConfirmEmpty(false);
-                    onEmptyTrash();
-                  }}
-                  className="underline font-semibold cursor-pointer"
-                >
-                  confirm
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmEmpty(false)}
-                  className="text-[var(--muted)] hover:underline cursor-pointer"
-                >
-                  cancel
-                </button>
-              </span>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setConfirmEmpty(true)}
-                className="hover:text-[var(--fg)] hover:underline cursor-pointer"
-              >
-                empty trash
-              </button>
-            )
-          )}
-          {items.length > 50 && (
-            <div className="flex items-center gap-2 font-mono tabular-nums">
-              <select
-                aria-label="Items per page"
-                value={pageSize}
-                onChange={(e) => onPageSizeChange(Number(e.target.value))}
-                className="bg-transparent border border-[var(--border)] px-1 py-0.5 text-xs text-[var(--fg)] cursor-pointer"
-              >
-                <option value={150}>150/pg</option>
-                <option value={200}>200/pg</option>
-                <option value={250}>250/pg</option>
-              </select>
-              {totalPages > 1 && (
-                <>
-                  <button
-                    type="button"
-                    disabled={safePage === 0}
-                    onClick={() => onPageChange(safePage - 1)}
-                    className="disabled:opacity-30 hover:underline cursor-pointer"
-                  >
-                    prev
-                  </button>
-                  <span>
-                    {safePage + 1}/{totalPages}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={safePage >= totalPages - 1}
-                    onClick={() => onPageChange(safePage + 1)}
-                    className="disabled:opacity-30 hover:underline cursor-pointer"
-                  >
-                    next
-                  </button>
-                </>
-              )}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Main scrollable Middle View grid with generous top/bottom vertical centering margins */}
-      <div ref={scrollRef} className="flex-1 overflow-y-auto px-6">
+      {/* Main infinite-scroll grid with restored vertical centering margins for scroll selection */}
+      <div
+        ref={scrollRef}
+        onClick={() => onClearSelection()}
+        className="flex-1 overflow-y-auto px-2 md:px-6"
+      >
         <div ref={gridRef} className="max-w-[1400px] mx-auto pt-[44vh] pb-[48vh]">
-          {/* Pre-first ('before' item 0) sentinel reachable via scroll and keyboard nav */}
-          {safePage === 0 && (
-            <div
-              ref={sentinelRef}
-              onClick={() => onScrollCurrentIndex(-1)}
-              className={`mb-5 h-7 flex items-center justify-center text-[11px] font-mono text-[var(--muted)] cursor-pointer transition-opacity ${
-                currentIndex === -1
-                  ? 'outline-current opacity-100 text-[var(--fg)]'
-                  : 'opacity-40 hover:opacity-80 border-b border-dashed border-[var(--border)]'
-              }`}
-            >
-              before first item
-            </div>
-          )}
+          {/* Discrete deselection / prepending zone above top item (no outline or text) */}
+          <div
+            ref={sentinelRef}
+            onClick={(e) => {
+              e.stopPropagation();
+              onScrollCurrentIndex(-1);
+              onClearSelection();
+            }}
+            aria-hidden="true"
+            className="h-7 mb-4 cursor-pointer"
+          />
 
           {items.length === 0 ? (
-            <div className="py-12 text-center text-sm text-[var(--muted)]">
+            <div className="py-16 text-center text-sm text-[var(--muted)]">
               empty
             </div>
           ) : (
             renderedContent
           )}
 
+          {/* Infinite scroll sentinel */}
+          {visibleCount < items.length && <div ref={loadMoreRef} className="h-8 w-full" />}
+
           {/* Permanently Deleted residual cache section at bottom of Trash */}
           {isTrash && permanentlyDeleted.length > 0 && (
             <section className="mt-16 pt-6 border-t border-[var(--border)] space-y-3">
-              <div className="text-xs font-mono text-[var(--muted)]">
+              <div className="text-xs font-mono text-[var(--muted)] text-center md:text-left">
                 permanently deleted (cached locally — removed automatically on 404)
               </div>
-              <div className="flex flex-wrap gap-4 opacity-65">
+              <div className="flex flex-wrap justify-center md:justify-start gap-4 opacity-65">
                 {permanentlyDeleted.map((rec) => (
                   <div key={rec.id} className="w-[150px] flex flex-col items-center">
                     <ThumbTile
@@ -540,7 +740,7 @@ export function MiddleView({
         </div>
       </div>
 
-      {/* Middle View 'n' Create Collection/Tag from selection popup */}
+      {/* Create Collection/Tag modal */}
       {showCreateModal && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
@@ -577,9 +777,11 @@ export function MiddleView({
                   new tag
                 </button>
               </div>
-              <span className="font-mono text-[var(--muted)]">
-                {Math.max(1, selectedKeys.size)} item(s)
-              </span>
+              {selectedKeys.size > 0 && (
+                <span className="font-mono text-[var(--muted)]">
+                  {selectedKeys.size} selected
+                </span>
+              )}
             </div>
 
             <div
@@ -607,7 +809,7 @@ export function MiddleView({
             />
 
             <div className="flex items-center justify-between text-[11px] text-[var(--muted)]">
-              <span>Enter to create &amp; open · Tab to switch · Esc to cancel</span>
+              <span>Enter to create · Tab to switch · Esc to cancel</span>
             </div>
           </div>
         </div>
@@ -640,51 +842,36 @@ export function buildTrashEntries(
     }
   }
 
-  // Group by type (collections -> tags -> images), within type by last added (trashedAt desc)
-  const typeRank = { collection: 0, tag: 1, drawing: 2 };
-  entries.sort((a, b) => {
-    if (typeRank[a.entryType] !== typeRank[b.entryType]) {
-      return typeRank[a.entryType] - typeRank[b.entryType];
-    }
-    return b.trashedAt - a.trashedAt;
-  });
-
-  const allDrawingIds = drawings.map((d) => d.id);
+  entries.sort((a, b) => b.trashedAt - a.trashedAt);
 
   return entries.map((entry) => {
     if (entry.entryType === 'collection') {
+      const col = entry.collection;
       return {
-        key: `collection:${entry.id}`,
+        key: `collection:${col.id}`,
         itemType: 'collection',
-        id: entry.id,
-        collection: entry.collection,
-        label: entry.collection.name,
-        coverDrawingId: pickRandomCoverId(
-          entry.collection.drawingIds,
-          `trash_col_${entry.id}_${coverSeed}`,
-        ),
+        id: col.id,
+        collection: col,
+        label: col.name,
+        coverDrawingId: pickRandomCoverId(col.drawingIds, `trash_col_${col.id}_${coverSeed}`),
       };
     }
     if (entry.entryType === 'tag') {
-      const taggedIds = drawings
-        .filter((d) => d.tagIds.includes(entry.id))
-        .map((d) => d.id);
+      const tag = entry.tag;
+      const memberIds = drawings.filter((d) => d.tagIds.includes(tag.id)).map((d) => d.id);
       return {
-        key: `tag:${entry.id}`,
+        key: `tag:${tag.id}`,
         itemType: 'tag',
-        id: entry.id,
-        tag: entry.tag,
-        label: entry.tag.name,
-        coverDrawingId: pickRandomCoverId(
-          taggedIds.length ? taggedIds : allDrawingIds,
-          `trash_tag_${entry.id}_${coverSeed}`,
-        ),
+        id: tag.id,
+        tag,
+        label: tag.name,
+        coverDrawingId: pickRandomCoverId(memberIds, `trash_tag_${tag.id}_${coverSeed}`),
       };
     }
     return {
-      key: `drawing:${entry.id}`,
+      key: `drawing:${entry.drawing.id}`,
       itemType: 'drawing',
-      id: entry.id,
+      id: entry.drawing.id,
       drawing: entry.drawing,
       directoryPath: entry.drawing.directoryPath,
     };

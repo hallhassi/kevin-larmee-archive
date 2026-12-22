@@ -9,7 +9,7 @@ import {
 import { blobToBase64, resolveThumbnailBlob } from '../lib/workerClient';
 import { getPreview500Url } from '../lib/r2Urls';
 import {
-  createDrawingDoc,
+  createDrawingDocsBatch,
   createTagDoc,
   makeId,
   sanitizeDocId,
@@ -132,7 +132,7 @@ export function IngestDrawer({
       }
 
       const existingIds = new Set(drawings.map((d) => d.id));
-      let added = 0;
+      const docsToCreate: Array<Omit<Drawing, 'createdAtMs' | 'updatedAtMs'>> = [];
       let addedBytes = 0;
 
       for (let i = 0; i < items.length; i++) {
@@ -147,7 +147,7 @@ export function IngestDrawer({
         existingIds.add(docId);
 
         const sizeBytes = Number(it.sizeBytes || 0);
-        await createDrawingDoc({
+        docsToCreate.push({
           id: docId,
           ownerId: uid,
           r2Key: String(it.r2Key || ''),
@@ -164,12 +164,14 @@ export function IngestDrawer({
           trashedAt: 0,
           aiAnalyzed: false,
         });
-        added++;
         addedBytes += sizeBytes;
-        if (i % 15 === 0 || i === items.length - 1) {
-          setStatusMessage(`Imported ${added}/${items.length} manifest records…`);
-        }
       }
+
+      setStatusMessage(`Writing ${docsToCreate.length} records in batches…`);
+      await createDrawingDocsBatch(docsToCreate, (written, total) => {
+        setStatusMessage(`Imported ${written}/${total} manifest records…`);
+      });
+      const added = docsToCreate.length;
 
       await updateArchiveMetaDoc({
         totalImages: activeDrawings.length + added,

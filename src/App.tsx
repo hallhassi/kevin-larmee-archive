@@ -23,10 +23,9 @@ import {
   requestPersistentStorage,
 } from './lib/idbCache';
 import { deleteFromR2Worker, getPreview500Url } from './lib/r2Urls';
-import { downloadDrawings, seededShuffle } from './lib/formatters';
+import { downloadDrawings, pickRandomCoverId } from './lib/formatters';
 import { usePinchZoom } from './hooks/usePinchZoom';
 import { TopBar } from './components/TopBar';
-import { TopView, type TopGridItem } from './components/TopView';
 import { buildTrashEntries, MiddleView, type MiddleRenderItem } from './components/MiddleView';
 import { BottomView } from './components/BottomView';
 import { TaggingOverlay } from './components/TaggingOverlay';
@@ -45,11 +44,7 @@ import type {
   ViewLevel,
 } from './types/archive';
 
-function categoryToTopKey(cat: CategoryRef): string {
-  if (cat.kind === 'all') return 'all';
-  if (cat.kind === 'trash') return 'trash';
-  return `${cat.kind}:${cat.id || ''}`;
-}
+const SYNTHETIC_ORIGINAL_ID = '__original__';
 
 function isSameCategory(a: CategoryRef | null, b: CategoryRef | null): boolean {
   if (!a || !b) return false;
@@ -88,42 +83,46 @@ export default function App() {
   const [authError, setAuthError] = useState('');
 
   // Archive data
-  const [loadingData, setLoadingData] = useState(false);
   const [drawings, setDrawings] = useState<Drawing[]>([]);
   const [collections, setCollections] = useState<ArchiveCollection[]>([]);
   const [tags, setTags] = useState<ArchiveTag[]>([]);
   const [meta, setMeta] = useState<ArchiveMeta | null>(null);
   const [permanentlyDeleted, setPermanentlyDeleted] = useState<PermanentlyDeletedRecord[]>([]);
 
-  // 3-Level View state
+  // 3-Level View state: Top (collections + tags grid) -> Middle (collection/tag/trash grid) -> Bottom (single image)
   const [viewLevel, setViewLevel] = useState<ViewLevel>('top');
-  const [activeCategory, setActiveCategory] = useState<CategoryRef>({ kind: 'all' });
+  const [activeCategory, setActiveCategory] = useState<CategoryRef>({
+    kind: 'collection',
+    id: SYNTHETIC_ORIGINAL_ID,
+  });
   const [prevMiddleCategory, setPrevMiddleCategory] = useState<CategoryRef | null>(null);
+  const hasVisitedMiddleRef = useRef(false);
 
-  // Random seeds: coverSeed for Top covers; allShuffleSeed ONLY shuffles 'all'
+  // Random seed for collection/tag cover tiles
   const [coverSeed] = useState<number>(() => Math.floor(Math.random() * 1_000_000));
-  const [allShuffleSeed, setAllShuffleSeed] = useState<number>(() =>
-    Math.floor(Math.random() * 1_000_000),
-  );
 
-  // Top View focus & creation state
-  const [topCurrentKey, setTopCurrentKey] = useState<string>('all');
-  const [topSelectedKeys, setTopSelectedKeys] = useState<Set<string>>(() => new Set(['all']));
-  const [topCreatingKind, setTopCreatingKind] = useState<'collection' | 'tag' | null>(null);
-  const topItemsRef = useRef<TopGridItem[]>([]);
-  const topScrollToKeyRef = useRef<(key: string) => void>(() => {});
-
-  // Middle & Bottom View focus, pagination & multi-selection
-  const [middlePageIndex, setMiddlePageIndex] = useState(0);
-  const [middlePageSize, setMiddlePageSize] = useState(200);
-  const [middleCurrentIndex, setMiddleCurrentIndex] = useState<number>(0); // -1 = 'before' first item
+  // Shared Grid focus & multi-selection (powers both Top Level and Middle View)
+  const [middleCurrentIndex, setMiddleCurrentIndex] = useState<number>(0); // -1 = discrete top deselection/prepending zone
   const [middleSelectedKeys, setMiddleSelectedKeys] = useState<Set<string>>(() => new Set());
   const [shiftAnchorIndex, setShiftAnchorIndex] = useState<number | null>(null);
   const [showMiddleCreateModal, setShowMiddleCreateModal] = useState(false);
+  const [createModalKind, setCreateModalKind] = useState<'collection' | 'tag'>('collection');
   const middleScrollToIndexRef = useRef<(index: number) => void>(() => {});
   const middleMeasureColsRef = useRef<() => number>(() => 4);
+  const middleDesiredColXRef = useRef<number | null>(null);
+  const middleStepRowRef = useRef<
+    (
+      fromIndex: number,
+      delta: -1 | 1,
+      desiredColX: number | null,
+    ) => { nextIndex: number; colX: number | null }
+  >((fromIndex, delta, desiredColX) => ({
+    nextIndex: fromIndex + delta * middleMeasureColsRef.current(),
+    colX: desiredColX,
+  }));
 
-  // Mobile sticky modifier arms
+  // Mobile keyboard HUD toggle & sticky modifier arms
+  const [mobileKeyboardOpen, setMobileKeyboardOpen] = useState(false);
   const [mobileCtrlArmed, setMobileCtrlArmed] = useState(false);
   const [mobileShiftArmed, setMobileShiftArmed] = useState(false);
 
@@ -140,14 +139,8 @@ export default function App() {
   const [ingestOpen, setIngestOpen] = useState(false);
   const [cloudflareOpen, setCloudflareOpen] = useState(false);
 
-  // Live toast / subtle status feedback
-  const [toast, setToast] = useState<string>('');
-  const toastTimerRef = useRef<number | null>(null);
-  const flashToast = useCallback((msg: string) => {
-    setToast(msg);
-    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(''), 2200);
-  }, []);
+  // Keep actions quiet (no transient clipboard/action tooltip popups)
+  const flashToast = useCallback((_msg: string) => {}, []);
 
   const pushUndo = useCallback((cmd: UndoCommand) => {
     setUndoStack((prev) => [...prev.slice(-49), cmd]);
@@ -163,39 +156,35 @@ export default function App() {
     return unsub;
   }, []);
 
-  const loadArchive = useCallback(async (uid: string) => {
-    setLoadingData(true);
-    const timeoutId = window.setTimeout(() => {
-      setLoadingData(false);
-    }, 6000);
-    try {
-      const [data, permDel] = await Promise.all([
-        fetchAllArchiveData(uid),
-        getAllPermanentlyDeletedRecords().catch(() => [] as PermanentlyDeletedRecord[]),
-      ]);
-      setDrawings(data.drawings);
-      setCollections(data.collections);
-      setTags(data.tags);
-      setMeta(data.meta);
-      setPermanentlyDeleted(permDel);
-    } catch (err) {
-      console.error('Archive load error:', err);
-      setMeta((prev) =>
-        prev ?? {
-          ownerId: uid,
-          totalImages: 0,
-          totalBytes: 0,
-          r2PublicBaseUrl: '',
-          useCfTransform: true,
-          workerUploadUrl: '',
-        },
-      );
-      flashToast('Sync warning — retrying or check console');
-    } finally {
-      window.clearTimeout(timeoutId);
-      setLoadingData(false);
-    }
-  }, [flashToast]);
+  const loadArchive = useCallback(
+    async (uid: string) => {
+      try {
+        const [data, permDel] = await Promise.all([
+          fetchAllArchiveData(uid),
+          getAllPermanentlyDeletedRecords().catch(() => [] as PermanentlyDeletedRecord[]),
+        ]);
+        setDrawings(data.drawings);
+        setCollections(data.collections);
+        setTags(data.tags);
+        setMeta(data.meta);
+        setPermanentlyDeleted(permDel);
+      } catch (err) {
+        console.error('Archive load error:', err);
+        setMeta((prev) =>
+          prev ?? {
+            ownerId: uid,
+            totalImages: 0,
+            totalBytes: 0,
+            r2PublicBaseUrl: '',
+            useCfTransform: true,
+            workerUploadUrl: '',
+          },
+        );
+        flashToast('Sync warning — retrying or check console');
+      }
+    },
+    [flashToast],
+  );
 
   useEffect(() => {
     if (authReady && user) {
@@ -204,6 +193,11 @@ export default function App() {
   }, [authReady, user, loadArchive]);
 
   // Derived active lists
+  const originalCollection = useMemo(
+    () => collections.find((c) => c.locked && !c.trashed) || null,
+    [collections],
+  );
+
   const activeTagsSorted = useMemo(
     () =>
       tags
@@ -212,33 +206,119 @@ export default function App() {
     [tags],
   );
 
+  const activeCollectionsSorted = useMemo(
+    () =>
+      collections
+        .filter((c) => !c.trashed)
+        .sort((a, b) => {
+          if (a.locked && !b.locked) return -1;
+          if (!a.locked && b.locked) return 1;
+          return b.lastViewedAt - a.lastViewedAt;
+        }),
+    [collections],
+  );
+
   const activeCollectionObj = useMemo(() => {
     if (activeCategory.kind !== 'collection' || !activeCategory.id) return null;
+    if (activeCategory.id === SYNTHETIC_ORIGINAL_ID) return originalCollection;
     return collections.find((c) => c.id === activeCategory.id) || null;
-  }, [activeCategory, collections]);
+  }, [activeCategory, collections, originalCollection]);
 
   const activeTagObj = useMemo(() => {
     if (activeCategory.kind !== 'tag' || !activeCategory.id) return null;
     return tags.find((t) => t.id === activeCategory.id) || null;
   }, [activeCategory, tags]);
 
-  const isLockedOriginal = Boolean(activeCollectionObj?.locked);
+  const isLockedOriginal =
+    viewLevel !== 'top' &&
+    activeCategory.kind === 'collection' &&
+    (activeCategory.id === SYNTHETIC_ORIGINAL_ID || Boolean(activeCollectionObj?.locked));
 
-  const categoryTitle = useMemo(() => {
-    if (activeCategory.kind === 'all') return 'all';
-    if (activeCategory.kind === 'trash') return 'trash';
-    if (activeCategory.kind === 'collection') return activeCollectionObj?.name || 'collection';
-    if (activeCategory.kind === 'tag') return activeTagObj?.name || 'tag';
-    return '';
-  }, [activeCategory, activeCollectionObj, activeTagObj]);
+  // Top Level grid items: Collections (including locked 'original') + grey '+' tile, then Tags + grey '+' tile
+  const topGridItems = useMemo<MiddleRenderItem[]>(() => {
+    const activeDrawings = drawings.filter((d) => !d.trashed);
+    const activeDrawingIds = activeDrawings.map((d) => d.id);
+    const byId = new Map(drawings.map((d) => [d.id, d]));
+    const result: MiddleRenderItem[] = [];
 
-  // Compute MiddleView render items: ONLY 'all' is shuffled!
-  const middleItems = useMemo<MiddleRenderItem[]>(() => {
+    const hasLockedOriginal = activeCollectionsSorted.some((c) => c.locked);
+    if (!hasLockedOriginal) {
+      result.push({
+        key: `collection:${SYNTHETIC_ORIGINAL_ID}`,
+        itemType: 'collection',
+        id: SYNTHETIC_ORIGINAL_ID,
+        label: 'original',
+        coverDrawingId: pickRandomCoverId(activeDrawingIds, `col_original_${coverSeed}`),
+        count: activeDrawingIds.length,
+      });
+    }
+
+    for (const col of activeCollectionsSorted) {
+      const memberIds = col.locked
+        ? activeDrawingIds
+        : col.drawingIds.filter((id) => {
+            const d = byId.get(id);
+            return d && !d.trashed;
+          });
+      result.push({
+        key: `collection:${col.id}`,
+        itemType: 'collection',
+        id: col.id,
+        collection: col,
+        label: col.name,
+        coverDrawingId: pickRandomCoverId(memberIds, `col_${col.id}_${coverSeed}`),
+        count: memberIds.length,
+      });
+    }
+
+    result.push({
+      key: 'create:collection',
+      itemType: 'create-collection',
+      id: 'create-collection',
+      label: 'new',
+    });
+
+    for (const tag of activeTagsSorted) {
+      const memberIds = activeDrawings
+        .filter((d) => d.tagIds.includes(tag.id))
+        .map((d) => d.id);
+      result.push({
+        key: `tag:${tag.id}`,
+        itemType: 'tag',
+        id: tag.id,
+        tag,
+        label: tag.name,
+        coverDrawingId: pickRandomCoverId(memberIds, `tag_${tag.id}_${coverSeed}`),
+        count: memberIds.length,
+      });
+    }
+
+    result.push({
+      key: 'create:tag',
+      itemType: 'create-tag',
+      id: 'create-tag',
+      label: 'new',
+    });
+
+    return result;
+  }, [activeCollectionsSorted, activeTagsSorted, drawings, coverSeed]);
+
+  // Middle View grid items (for active collection, locked original, tag, or trash)
+  const categoryItems = useMemo<MiddleRenderItem[]>(() => {
     const activeDrawings = drawings.filter((d) => !d.trashed);
 
-    if (activeCategory.kind === 'all') {
-      const shuffled = seededShuffle(activeDrawings, allShuffleSeed);
-      return shuffled.map((d) => ({
+    if (activeCategory.kind === 'trash') {
+      return buildTrashEntries(drawings, collections, tags, coverSeed);
+    }
+
+    if (
+      activeCategory.kind === 'collection' &&
+      (activeCategory.id === SYNTHETIC_ORIGINAL_ID || activeCollectionObj?.locked)
+    ) {
+      const ordered = [...activeDrawings].sort((a, b) =>
+        a.originalPath.localeCompare(b.originalPath, undefined, { numeric: true }),
+      );
+      return ordered.map((d) => ({
         key: `drawing:${d.id}`,
         itemType: 'drawing',
         id: d.id,
@@ -247,30 +327,11 @@ export default function App() {
       }));
     }
 
-    if (activeCategory.kind === 'trash') {
-      return buildTrashEntries(drawings, collections, tags, coverSeed);
-    }
-
     if (activeCategory.kind === 'collection' && activeCollectionObj) {
-      if (activeCollectionObj.locked) {
-        // Locked 'original' collection: all non-trashed drawings in exact ZIP/directory order
-        const ordered = [...activeDrawings].sort((a, b) =>
-          a.originalPath.localeCompare(b.originalPath, undefined, { numeric: true }),
-        );
-        return ordered.map((d) => ({
-          key: `drawing:${d.id}`,
-          itemType: 'drawing',
-          id: d.id,
-          drawing: d,
-          directoryPath: d.directoryPath,
-        }));
-      }
-
       const byId = new Map(drawings.map((d) => [d.id, d]));
       const result: MiddleRenderItem[] = [];
       for (const id of activeCollectionObj.drawingIds) {
         const d = byId.get(id);
-        // Allow inspecting drawings inside a trashed collection too
         if (d && (!d.trashed || activeCollectionObj.trashed)) {
           result.push({
             key: `drawing:${d.id}`,
@@ -285,7 +346,6 @@ export default function App() {
     }
 
     if (activeCategory.kind === 'tag' && activeTagObj) {
-      // Tags are NOT shuffled — keep clean consistent order (newest first)
       const matching = drawings
         .filter((d) => (!d.trashed || activeTagObj.trashed) && d.tagIds.includes(activeTagObj.id))
         .sort((a, b) => b.createdAtMs - a.createdAtMs);
@@ -299,20 +359,13 @@ export default function App() {
     }
 
     return [];
-  }, [
-    activeCategory,
-    activeCollectionObj,
-    activeTagObj,
-    drawings,
-    collections,
-    tags,
-    allShuffleSeed,
-    coverSeed,
-  ]);
+  }, [activeCategory, activeCollectionObj, activeTagObj, drawings, collections, tags, coverSeed]);
+
+  // Active list for whichever grid level is open (Top uses the exact same MiddleView grid & logic)
+  const middleItems = viewLevel === 'top' ? topGridItems : categoryItems;
 
   // Keep middleCurrentIndex in bounds when list shrinks
   useEffect(() => {
-    if (viewLevel === 'top') return;
     if (middleItems.length === 0) {
       setMiddleCurrentIndex(-1);
       setMiddleSelectedKeys(new Set());
@@ -323,18 +376,40 @@ export default function App() {
       setMiddleCurrentIndex(clamped);
       setMiddleSelectedKeys(new Set([middleItems[clamped].key]));
     }
-  }, [middleItems, middleCurrentIndex, viewLevel]);
+  }, [middleItems, middleCurrentIndex]);
 
-  // Enter a category (Top -> Middle, or switching Middle/Bottom category)
+  // Return to Top Level, focusing the collection/tag we just exited
+  const goTop = useCallback(
+    (focusCat?: CategoryRef) => {
+      const cat = focusCat ?? activeCategory;
+      let targetIdx = 0;
+      if (cat.kind === 'collection' && cat.id) {
+        const found = topGridItems.findIndex((i) => i.itemType === 'collection' && i.id === cat.id);
+        if (found >= 0) targetIdx = found;
+      } else if (cat.kind === 'tag' && cat.id) {
+        const found = topGridItems.findIndex((i) => i.itemType === 'tag' && i.id === cat.id);
+        if (found >= 0) targetIdx = found;
+      }
+      middleDesiredColXRef.current = null;
+      setViewLevel('top');
+      setMiddleCurrentIndex(targetIdx);
+      setMiddleSelectedKeys(topGridItems[targetIdx] ? new Set([topGridItems[targetIdx].key]) : new Set());
+      setShiftAnchorIndex(null);
+      setTaggingOpen(false);
+    },
+    [activeCategory, topGridItems],
+  );
+
+  // Enter a category into Middle View (records previous non-top place for 'view' toggling)
   const enterCategory = useCallback(
     (cat: CategoryRef, recordHistory = true) => {
-      if (recordHistory && viewLevel === 'middle' && !isSameCategory(activeCategory, cat)) {
+      if (recordHistory && hasVisitedMiddleRef.current && !isSameCategory(activeCategory, cat)) {
         setPrevMiddleCategory(activeCategory);
       }
+      hasVisitedMiddleRef.current = true;
 
-      // Stamp lastViewedAt on collections/tags for most-recently-viewed sorting
       const now = Date.now();
-      if (cat.kind === 'collection' && cat.id) {
+      if (cat.kind === 'collection' && cat.id && cat.id !== SYNTHETIC_ORIGINAL_ID) {
         setCollections((prev) =>
           prev.map((c) => (c.id === cat.id ? { ...c, lastViewedAt: now } : c)),
         );
@@ -346,30 +421,43 @@ export default function App() {
         void updateTagField(cat.id, { lastViewedAt: now });
       }
 
+      middleDesiredColXRef.current = null;
       setActiveCategory(cat);
       setViewLevel('middle');
-      setMiddlePageIndex(0);
       setMiddleCurrentIndex(0);
       setMiddleSelectedKeys(new Set());
       setShiftAnchorIndex(null);
       setTaggingOpen(false);
     },
-    [viewLevel, activeCategory],
+    [activeCategory],
   );
 
-  // When entering Middle View with items, select index 0 as initial single selection
-  useEffect(() => {
-    if (viewLevel === 'middle' && middleItems.length > 0 && middleSelectedKeys.size === 0 && middleCurrentIndex >= 0) {
-      const target = middleItems[Math.min(middleCurrentIndex, middleItems.length - 1)];
-      if (target) setMiddleSelectedKeys(new Set([target.key]));
-    }
-  }, [viewLevel, middleItems, middleSelectedKeys.size, middleCurrentIndex]);
+  const openOriginalCollection = useCallback(() => {
+    enterCategory({
+      kind: 'collection',
+      id: originalCollection?.id || SYNTHETIC_ORIGINAL_ID,
+    });
+  }, [enterCategory, originalCollection]);
 
-  // Enter Bottom View (only for single drawing item!)
+  // Open create collection/tag modal
+  const openCreateModal = useCallback((kind: 'collection' | 'tag') => {
+    setCreateModalKind(kind);
+    setShowMiddleCreateModal(true);
+  }, []);
+
+  // Enter item at index (Top -> Middle, Middle -> Bottom, or '+' -> create modal)
   const enterBottomAtIndex = useCallback(
     (idx: number) => {
       const item = middleItems[idx];
       if (!item) return;
+      if (item.itemType === 'create-collection') {
+        openCreateModal('collection');
+        return;
+      }
+      if (item.itemType === 'create-tag') {
+        openCreateModal('tag');
+        return;
+      }
       if (item.itemType === 'collection') {
         enterCategory({ kind: 'collection', id: item.id });
         return;
@@ -382,25 +470,15 @@ export default function App() {
       setMiddleSelectedKeys(new Set([item.key]));
       setViewLevel('bottom');
     },
-    [middleItems, enterCategory],
+    [middleItems, enterCategory, openCreateModal],
   );
 
-  // Move middle current index & scroll target into viewport center (replaces single selection, preserves multi-selection!)
+  // Move current index & scroll target into viewport center
   const navigateMiddleTo = useCallback(
     (targetIdx: number, extendShift: boolean, toggleCtrl: boolean) => {
-      const minIdx = -1; // -1 is 'before' first item sentinel
+      const minIdx = -1;
       const maxIdx = Math.max(-1, middleItems.length - 1);
       const clamped = Math.max(minIdx, Math.min(maxIdx, targetIdx));
-
-      // Flip page if moving across pagination boundary
-      if (clamped >= 0) {
-        const targetPage = Math.floor(clamped / middlePageSize);
-        if (targetPage !== middlePageIndex) {
-          setMiddlePageIndex(targetPage);
-        }
-      } else if (middlePageIndex !== 0) {
-        setMiddlePageIndex(0);
-      }
 
       setMiddleCurrentIndex(clamped);
 
@@ -425,27 +503,30 @@ export default function App() {
               return next;
             });
           } else {
-            // Scrolling / navigating undoes a single selection, NOT a multi-selection!
             setMiddleSelectedKeys((prev) => (prev.size > 1 ? prev : new Set([item.key])));
             setShiftAnchorIndex(null);
           }
         }
       } else if (!extendShift && !toggleCtrl) {
-        setMiddleSelectedKeys((prev) => (prev.size > 1 ? prev : new Set()));
+        // Discrete deselection/prepending zone above first item
+        setMiddleSelectedKeys(new Set());
+        setShiftAnchorIndex(null);
       }
 
       window.requestAnimationFrame(() => {
         middleScrollToIndexRef.current(clamped);
       });
     },
-    [middleItems, middlePageSize, middlePageIndex, middleCurrentIndex, shiftAnchorIndex],
+    [middleItems, middleCurrentIndex, shiftAnchorIndex],
   );
 
-  // Scroll-driven current update in Middle View (no programmatic scroll)
+  // Scroll-driven current update in Grid View (no programmatic scroll)
   const handleMiddleScrollCurrent = useCallback(
     (idx: number) => {
+      middleDesiredColXRef.current = null;
       setMiddleCurrentIndex(idx);
       if (idx === -1) {
+        // Scrolling into discrete zone above top item deselects current single selection
         setMiddleSelectedKeys((prev) => (prev.size > 1 ? prev : new Set()));
         return;
       }
@@ -475,13 +556,42 @@ export default function App() {
     [middleItems, mobileShiftArmed, mobileCtrlArmed, shiftAnchorIndex, middleCurrentIndex],
   );
 
-  // Click selection in Middle View: NEVER scrolls!
+  // Click empty background to deselect all
+  const handleClearSelection = useCallback(() => {
+    if (middleSelectedKeys.size > 0 || shiftAnchorIndex !== null) {
+      setMiddleSelectedKeys(new Set());
+      setShiftAnchorIndex(null);
+    }
+  }, [middleSelectedKeys.size, shiftAnchorIndex]);
+
+  // Click handling in Top & Middle Grid Views: click-to-deselect, direct open for collections/tags & '+' tiles
   const handleMiddleClickItem = useCallback(
     (idx: number, e: React.MouseEvent) => {
       const item = middleItems[idx];
       if (!item) return;
+      middleDesiredColXRef.current = null;
+
+      if (item.itemType === 'create-collection') {
+        openCreateModal('collection');
+        return;
+      }
+      if (item.itemType === 'create-tag') {
+        openCreateModal('tag');
+        return;
+      }
+
       const useShift = e.shiftKey || mobileShiftArmed;
       const useCtrl = e.ctrlKey || e.metaKey || mobileCtrlArmed;
+
+      // Plain click on collection or tag enters it directly
+      if (!useShift && !useCtrl && (item.itemType === 'collection' || item.itemType === 'tag')) {
+        enterCategory(
+          item.itemType === 'collection'
+            ? { kind: 'collection', id: item.id }
+            : { kind: 'tag', id: item.id },
+        );
+        return;
+      }
 
       setMiddleCurrentIndex(idx);
 
@@ -498,19 +608,34 @@ export default function App() {
       } else if (useCtrl) {
         setMiddleSelectedKeys((prev) => {
           const next = new Set(prev);
-          if (next.has(item.key) && next.size > 1) next.delete(item.key);
+          if (next.has(item.key)) next.delete(item.key);
           else next.add(item.key);
           return next;
         });
       } else {
-        setMiddleSelectedKeys(new Set([item.key]));
-        setShiftAnchorIndex(idx);
+        // Click to deselect when clicking an already-selected single item
+        if (middleSelectedKeys.size === 1 && middleSelectedKeys.has(item.key)) {
+          setMiddleSelectedKeys(new Set());
+          setShiftAnchorIndex(null);
+        } else {
+          setMiddleSelectedKeys(new Set([item.key]));
+          setShiftAnchorIndex(idx);
+        }
       }
     },
-    [middleItems, mobileShiftArmed, mobileCtrlArmed, shiftAnchorIndex, middleCurrentIndex],
+    [
+      middleItems,
+      mobileShiftArmed,
+      mobileCtrlArmed,
+      shiftAnchorIndex,
+      middleCurrentIndex,
+      middleSelectedKeys,
+      enterCategory,
+      openCreateModal,
+    ],
   );
 
-  // Resolve currently selected MiddleRenderItems (falling back to current item)
+  // Resolve currently selected MiddleRenderItems (falling back to current item in Bottom View)
   const getSelectedMiddleItems = useCallback((): MiddleRenderItem[] => {
     if (viewLevel === 'bottom') {
       const cur = middleItems[middleCurrentIndex];
@@ -519,10 +644,10 @@ export default function App() {
     const selected = middleItems.filter((it) => middleSelectedKeys.has(it.key));
     if (selected.length > 0) return selected;
     const cur = middleItems[middleCurrentIndex];
-    return cur ? [cur] : [];
+    return cur && cur.itemType !== 'create-collection' && cur.itemType !== 'create-tag' ? [cur] : [];
   }, [viewLevel, middleItems, middleSelectedKeys, middleCurrentIndex]);
 
-  // Download selected drawings (works in Middle & Bottom views)
+  // Download selected drawings
   const handleDownloadSelected = useCallback(async () => {
     const selected = getSelectedMiddleItems();
     const toDownload = selected
@@ -533,7 +658,7 @@ export default function App() {
     await downloadDrawings(toDownload, meta);
   }, [getSelectedMiddleItems, meta, flashToast]);
 
-  // Toggle tag on selected drawings (for Tagging Overlay & Bottom View clickable delete)
+  // Toggle tag on selected drawings
   const applyTagToggle = useCallback(
     async (tagId: string, forceRemove = false, explicitDrawingId?: string) => {
       const targetDrawings: Drawing[] = explicitDrawingId
@@ -589,37 +714,36 @@ export default function App() {
 
   // Copy (yank: 'y' / Ctrl+C)
   const handleCopy = useCallback(() => {
-    if (viewLevel === 'top') {
-      const item = topItemsRef.current.find((i) => i.key === topCurrentKey);
-      if (!item || (item.category.kind !== 'collection' && item.category.kind !== 'tag')) return;
-      if (!item.category.id) return;
+    const selected = getSelectedMiddleItems();
+    const drawingIds = selected.filter((s) => s.itemType === 'drawing').map((s) => s.id);
+    if (drawingIds.length > 0) {
       setClipboard({
         mode: 'copy',
-        itemType: item.category.kind,
-        ids: [item.category.id],
-        sourceCategory: null,
+        itemType: 'drawing',
+        ids: drawingIds,
+        sourceCategory: activeCategory,
       });
-      flashToast(`Yanked ${item.label}`);
+      flashToast(`Copied ${drawingIds.length} image(s)`);
       return;
     }
 
-    const selected = getSelectedMiddleItems();
-    const drawingIds = selected.filter((s) => s.itemType === 'drawing').map((s) => s.id);
-    if (drawingIds.length === 0) return;
-    setClipboard({
-      mode: 'copy',
-      itemType: 'drawing',
-      ids: drawingIds,
-      sourceCategory: activeCategory,
-    });
-    flashToast(`Copied ${drawingIds.length} image(s)`);
-  }, [viewLevel, topCurrentKey, getSelectedMiddleItems, activeCategory, flashToast]);
+    const firstCat = selected.find((s) => s.itemType === 'collection' || s.itemType === 'tag');
+    if (firstCat && (firstCat.itemType === 'collection' || firstCat.itemType === 'tag')) {
+      setClipboard({
+        mode: 'copy',
+        itemType: firstCat.itemType,
+        ids: [firstCat.id],
+        sourceCategory: null,
+      });
+      flashToast(`Yanked ${firstCat.label || firstCat.id}`);
+    }
+  }, [getSelectedMiddleItems, activeCategory, flashToast]);
 
   // Cut ('d' / Ctrl+X)
   const handleCut = useCallback(async () => {
     if (viewLevel === 'top') return;
     if (isLockedOriginal) {
-      flashToast('original collection is locked (use y to copy)');
+      flashToast('original is locked (use y to copy)');
       return;
     }
 
@@ -698,30 +822,8 @@ export default function App() {
           }
         },
       });
-    } else if (activeCategory.kind === 'all') {
-      const now = Date.now();
-      setDrawings((prev) =>
-        prev.map((d) => (idSet.has(d.id) ? { ...d, trashed: true, trashedAt: now } : d)),
-      );
-      await updateDrawingsTrashState(drawingIds, true, now);
-      pushUndo({
-        label: 'Cut to trash',
-        undo: async () => {
-          setDrawings((prev) =>
-            prev.map((d) => (idSet.has(d.id) ? { ...d, trashed: false, trashedAt: 0 } : d)),
-          );
-          await updateDrawingsTrashState(drawingIds, false, 0);
-        },
-        redo: async () => {
-          setDrawings((prev) =>
-            prev.map((d) => (idSet.has(d.id) ? { ...d, trashed: true, trashedAt: now } : d)),
-          );
-          await updateDrawingsTrashState(drawingIds, true, now);
-        },
-      });
     }
 
-    // Subsequent image becomes current
     const remaining = middleItems.filter((it) => !idSet.has(it.id));
     if (remaining.length > 0) {
       const nextIdx = Math.min(Math.max(0, firstRemovedIdx), remaining.length - 1);
@@ -745,21 +847,29 @@ export default function App() {
     flashToast,
   ]);
 
-  // Paste ('p' / Ctrl+V) — works at Top Level (into current collection/tag) AND Middle/Bottom (including index -1 pre-first sentinel!)
+  // Paste ('p' / Ctrl+V) — pastes into active collection/tag (prepending when at index -1) OR into focused collection/tag at Top Level!
   const handlePaste = useCallback(async () => {
     if (!clipboard || clipboard.itemType !== 'drawing' || clipboard.ids.length === 0) return;
 
-    // Resolve target category: Top View pastes into whichever Collection or Tag is current!
     let targetCat: CategoryRef = activeCategory;
+    let pastingOntoTopTile = false;
     if (viewLevel === 'top') {
-      const topItem = topItemsRef.current.find((i) => i.key === topCurrentKey);
-      if (!topItem) return;
-      targetCat = topItem.category;
+      const curItem = middleItems[middleCurrentIndex];
+      if (!curItem) return;
+      if (curItem.itemType === 'collection') {
+        targetCat = { kind: 'collection', id: curItem.id };
+        pastingOntoTopTile = true;
+      } else if (curItem.itemType === 'tag') {
+        targetCat = { kind: 'tag', id: curItem.id };
+        pastingOntoTopTile = true;
+      } else {
+        return;
+      }
     }
 
     if (targetCat.kind === 'collection' && targetCat.id) {
       const col = collections.find((c) => c.id === targetCat.id);
-      if (!col || col.locked) {
+      if (!col || col.locked || targetCat.id === SYNTHETIC_ORIGINAL_ID) {
         flashToast('Cannot paste into locked original collection');
         return;
       }
@@ -769,10 +879,10 @@ export default function App() {
       const cleaned = prevIds.filter((id) => !pasteSet.has(id));
 
       let insertPos: number;
-      if (viewLevel === 'top') {
+      if (pastingOntoTopTile) {
         insertPos = cleaned.length;
       } else if (middleCurrentIndex === -1) {
-        // Pre-first sentinel: insert at index 0!
+        // Prepend above the first item!
         insertPos = 0;
       } else {
         const curItem = middleItems[middleCurrentIndex];
@@ -807,8 +917,7 @@ export default function App() {
         },
       });
 
-      if (viewLevel !== 'top') {
-        // Pasted image becomes current
+      if (!pastingOntoTopTile) {
         setMiddleCurrentIndex(insertPos);
         setMiddleSelectedKeys(new Set([`drawing:${clipboard.ids[0]}`]));
         window.requestAnimationFrame(() => middleScrollToIndexRef.current(insertPos));
@@ -864,27 +973,11 @@ export default function App() {
         },
       });
       flashToast(`Added ${clipboard.ids.length} to tag ${tag.name}`);
-      return;
-    }
-
-    if (targetCat.kind === 'all') {
-      // Pasting into 'all' restores trashed drawings if they were trashed
-      const pasteSet = new Set(clipboard.ids);
-      const trashedOnes = drawings.filter((d) => pasteSet.has(d.id) && d.trashed);
-      if (trashedOnes.length > 0) {
-        const restoreIds = trashedOnes.map((d) => d.id);
-        setDrawings((prev) =>
-          prev.map((d) => (pasteSet.has(d.id) ? { ...d, trashed: false, trashedAt: 0 } : d)),
-        );
-        await updateDrawingsTrashState(restoreIds, false, 0);
-        flashToast(`Restored ${restoreIds.length} drawing(s) to all`);
-      }
     }
   }, [
     clipboard,
-    activeCategory,
     viewLevel,
-    topCurrentKey,
+    activeCategory,
     collections,
     tags,
     drawings,
@@ -894,73 +987,75 @@ export default function App() {
     flashToast,
   ]);
 
-  // Context-aware Delete (forceToTrash = true for Ctrl+Delete!)
+  // Context-aware Delete (forceToTrash = true for Ctrl+Delete)
   const handleDelete = useCallback(
     async (forceToTrash = false) => {
-      // Top View delete moves current Collection or Tag to Trash
-      if (viewLevel === 'top') {
-        const topItem = topItemsRef.current.find((i) => i.key === topCurrentKey);
-        if (!topItem || !topItem.category.id) return;
-        const now = Date.now();
-        if (topItem.category.kind === 'collection') {
-          if (topItem.locked) {
-            flashToast('original collection is locked');
-            return;
-          }
-          const colId = topItem.category.id;
-          setCollections((prev) =>
-            prev.map((c) => (c.id === colId ? { ...c, trashed: true, trashedAt: now } : c)),
-          );
-          await updateCollectionField(colId, { trashed: true, trashedAt: now });
-          pushUndo({
-            label: `Trash collection ${topItem.label}`,
-            undo: async () => {
-              setCollections((prev) =>
-                prev.map((c) => (c.id === colId ? { ...c, trashed: false, trashedAt: 0 } : c)),
-              );
-              await updateCollectionField(colId, { trashed: false, trashedAt: 0 });
-            },
-            redo: async () => {
-              setCollections((prev) =>
-                prev.map((c) => (c.id === colId ? { ...c, trashed: true, trashedAt: now } : c)),
-              );
-              await updateCollectionField(colId, { trashed: true, trashedAt: now });
-            },
-          });
-          flashToast(`Moved "${topItem.label}" to trash`);
-        } else if (topItem.category.kind === 'tag') {
-          const tagId = topItem.category.id;
-          setTags((prev) =>
-            prev.map((t) => (t.id === tagId ? { ...t, trashed: true, trashedAt: now } : t)),
-          );
-          await updateTagField(tagId, { trashed: true, trashedAt: now });
-          pushUndo({
-            label: `Trash tag ${topItem.label}`,
-            undo: async () => {
-              setTags((prev) =>
-                prev.map((t) => (t.id === tagId ? { ...t, trashed: false, trashedAt: 0 } : t)),
-              );
-              await updateTagField(tagId, { trashed: false, trashedAt: 0 });
-            },
-            redo: async () => {
-              setTags((prev) =>
-                prev.map((t) => (t.id === tagId ? { ...t, trashed: true, trashedAt: now } : t)),
-              );
-              await updateTagField(tagId, { trashed: true, trashedAt: now });
-            },
-          });
-          flashToast(`Moved tag "${topItem.label}" to trash`);
-        }
-        return;
-      }
-
       const selected = getSelectedMiddleItems();
       if (selected.length === 0) return;
+
+      // Top Level delete moves selected Collection(s) or Tag(s) to Trash
+      if (viewLevel === 'top') {
+        const now = Date.now();
+        let movedCount = 0;
+        for (const item of selected) {
+          if (item.itemType === 'collection') {
+            if (item.collection?.locked || item.id === SYNTHETIC_ORIGINAL_ID) {
+              flashToast('original collection is locked');
+              continue;
+            }
+            const colId = item.id;
+            setCollections((prev) =>
+              prev.map((c) => (c.id === colId ? { ...c, trashed: true, trashedAt: now } : c)),
+            );
+            await updateCollectionField(colId, { trashed: true, trashedAt: now });
+            pushUndo({
+              label: `Trash collection ${item.label || colId}`,
+              undo: async () => {
+                setCollections((prev) =>
+                  prev.map((c) => (c.id === colId ? { ...c, trashed: false, trashedAt: 0 } : c)),
+                );
+                await updateCollectionField(colId, { trashed: false, trashedAt: 0 });
+              },
+              redo: async () => {
+                setCollections((prev) =>
+                  prev.map((c) => (c.id === colId ? { ...c, trashed: true, trashedAt: now } : c)),
+                );
+                await updateCollectionField(colId, { trashed: true, trashedAt: now });
+              },
+            });
+            movedCount++;
+          } else if (item.itemType === 'tag') {
+            const tagId = item.id;
+            setTags((prev) =>
+              prev.map((t) => (t.id === tagId ? { ...t, trashed: true, trashedAt: now } : t)),
+            );
+            await updateTagField(tagId, { trashed: true, trashedAt: now });
+            pushUndo({
+              label: `Trash tag ${item.label || tagId}`,
+              undo: async () => {
+                setTags((prev) =>
+                  prev.map((t) => (t.id === tagId ? { ...t, trashed: false, trashedAt: 0 } : t)),
+                );
+                await updateTagField(tagId, { trashed: false, trashedAt: 0 });
+              },
+              redo: async () => {
+                setTags((prev) =>
+                  prev.map((t) => (t.id === tagId ? { ...t, trashed: true, trashedAt: now } : t)),
+                );
+                await updateTagField(tagId, { trashed: true, trashedAt: now });
+              },
+            });
+            movedCount++;
+          }
+        }
+        if (movedCount > 0) flashToast(`Moved ${movedCount} item(s) to trash`);
+        return;
+      }
 
       const selectedKeySet = new Set(selected.map((s) => s.key));
       const firstIdx = middleItems.findIndex((it) => selectedKeySet.has(it.key));
 
-      // Inside Trash: PERMANENT DELETION (irreversible, excluded from undo!)
+      // Inside Trash: PERMANENT DELETION
       if (activeCategory.kind === 'trash') {
         let deletedBytes = 0;
         let deletedImagesCount = 0;
@@ -973,19 +1068,17 @@ export default function App() {
             await permanentlyDeleteTagDoc(item.id);
             setTags((prev) => prev.filter((t) => t.id !== item.id));
           } else if (item.itemType === 'drawing' && item.drawing) {
-            // Delete from R2 via Worker if configured (never re-added!)
             if (meta?.workerUploadUrl && item.drawing.r2Key) {
               try {
                 await deleteFromR2Worker(meta.workerUploadUrl, item.drawing.r2Key);
               } catch {
-                // Continue Firestore cleanup even if R2 object was never uploaded
+                // continue Firestore cleanup
               }
             }
             await permanentlyDeleteDrawingDoc(item.id);
             deletedBytes += item.drawing.sizeBytes;
             deletedImagesCount++;
 
-            // Record in 'permanently deleted' local cache list until 404 / cache eviction
             const rec: PermanentlyDeletedRecord = {
               id: item.drawing.id,
               originalFilename: item.drawing.originalFilename,
@@ -1007,7 +1100,6 @@ export default function App() {
           await updateArchiveMetaDoc({ totalImages: nextImages, totalBytes: nextBytes });
         }
 
-        // Permanent deletion cannot be undone — clear undo/redo stacks to keep invariants pure
         setUndoStack([]);
         setRedoStack([]);
         flashToast(`Permanently deleted ${selected.length} item(s)`);
@@ -1016,8 +1108,7 @@ export default function App() {
         if (drawingIds.length === 0) return;
         const idSet = new Set(drawingIds);
 
-        // Move to Trash if in 'all' OR Ctrl+Delete (forceToTrash)
-        if (activeCategory.kind === 'all' || forceToTrash) {
+        if (forceToTrash) {
           const now = Date.now();
           setDrawings((prev) =>
             prev.map((d) => (idSet.has(d.id) ? { ...d, trashed: true, trashedAt: now } : d)),
@@ -1039,11 +1130,10 @@ export default function App() {
             },
           });
           flashToast(`Moved ${drawingIds.length} to trash`);
+        } else if (isLockedOriginal) {
+          flashToast('original is locked (use Ctrl+Delete to move to trash)');
+          return;
         } else if (activeCategory.kind === 'collection' && activeCollectionObj) {
-          if (activeCollectionObj.locked) {
-            flashToast('original is locked (use Ctrl+Delete to move to trash)');
-            return;
-          }
           const prevIds = [...activeCollectionObj.drawingIds];
           const nextIds = prevIds.filter((id) => !idSet.has(id));
           setCollections((prev) =>
@@ -1111,7 +1201,6 @@ export default function App() {
         }
       }
 
-      // Subsequent item becomes current
       const remaining = middleItems.filter((it) => !selectedKeySet.has(it.key));
       if (remaining.length > 0) {
         const nextIdx = Math.min(Math.max(0, firstIdx), remaining.length - 1);
@@ -1125,7 +1214,7 @@ export default function App() {
     },
     [
       viewLevel,
-      topCurrentKey,
+      isLockedOriginal,
       getSelectedMiddleItems,
       middleItems,
       activeCategory,
@@ -1206,7 +1295,7 @@ export default function App() {
     flashToast(`Redid: ${last.label}`);
   }, [redoStack, flashToast]);
 
-  // 'v' toggle ONLY in Middle View
+  // 'v' / View toggle strictly between two middle-view places ('top' is never one of those places)
   const handleToggleLastMiddleView = useCallback(() => {
     if (viewLevel !== 'middle' || !prevMiddleCategory) return;
     const target = prevMiddleCategory;
@@ -1214,58 +1303,17 @@ export default function App() {
     enterCategory(target, false);
   }, [viewLevel, prevMiddleCategory, activeCategory, enterCategory]);
 
-  // Create collection or tag in Top View ('n')
-  const handleTopCommitCreate = useCallback(
-    async (kind: 'collection' | 'tag', name: string) => {
-      if (!user) return;
-      setTopCreatingKind(null);
-      const now = Date.now();
-      if (kind === 'collection') {
-        const col: ArchiveCollection = {
-          id: makeId('col'),
-          ownerId: user.uid,
-          name,
-          drawingIds: [],
-          locked: false,
-          isAiSuggested: false,
-          trashed: false,
-          trashedAt: 0,
-          lastViewedAt: now,
-          createdAtMs: now,
-          updatedAtMs: now,
-        };
-        setCollections((prev) => [col, ...prev]);
-        await createCollectionDoc(col);
-        setTopCurrentKey(`collection:${col.id}`);
-        setTopSelectedKeys(new Set([`collection:${col.id}`]));
-      } else {
-        const tag: ArchiveTag = {
-          id: makeId('tag'),
-          ownerId: user.uid,
-          name,
-          trashed: false,
-          trashedAt: 0,
-          lastViewedAt: now,
-          createdAtMs: now,
-          updatedAtMs: now,
-        };
-        setTags((prev) => [tag, ...prev]);
-        await createTagDoc(tag);
-        setTopCurrentKey(`tag:${tag.id}`);
-        setTopSelectedKeys(new Set([`tag:${tag.id}`]));
-      }
-    },
-    [user],
-  );
-
-  // Create collection or tag FROM SELECTION in Middle View ('n') -> enters it & sets prevMiddleCategory so 'v' jumps back!
+  // Create collection or tag (includes any selected drawings when created from Middle View)
   const handleMiddleCommitCreate = useCallback(
     async (kind: 'collection' | 'tag', name: string) => {
       if (!user) return;
       setShowMiddleCreateModal(false);
-      const selectedDrawings = getSelectedMiddleItems()
-        .filter((it) => it.itemType === 'drawing')
-        .map((it) => it.id);
+      const selectedDrawings =
+        viewLevel === 'middle'
+          ? middleItems
+              .filter((it) => middleSelectedKeys.has(it.key) && it.itemType === 'drawing')
+              .map((it) => it.id)
+          : [];
       const now = Date.now();
 
       if (kind === 'collection') {
@@ -1284,8 +1332,10 @@ export default function App() {
         };
         setCollections((prev) => [col, ...prev]);
         await createCollectionDoc(col);
-        setPrevMiddleCategory(activeCategory);
-        enterCategory({ kind: 'collection', id: col.id }, false);
+        if (viewLevel === 'middle') {
+          setPrevMiddleCategory(activeCategory);
+          enterCategory({ kind: 'collection', id: col.id }, false);
+        }
       } else {
         const tag: ArchiveTag = {
           id: makeId('tag'),
@@ -1300,23 +1350,27 @@ export default function App() {
         setTags((prev) => [tag, ...prev]);
         await createTagDoc(tag);
 
-        const selSet = new Set(selectedDrawings);
-        setDrawings((prev) =>
-          prev.map((d) => (selSet.has(d.id) ? { ...d, tagIds: [...d.tagIds, tag.id] } : d)),
-        );
-        for (const id of selectedDrawings) {
-          const d = drawings.find((x) => x.id === id);
-          if (d) await updateDrawingTags(id, [...d.tagIds, tag.id]);
+        if (selectedDrawings.length > 0) {
+          const selSet = new Set(selectedDrawings);
+          setDrawings((prev) =>
+            prev.map((d) => (selSet.has(d.id) ? { ...d, tagIds: [...d.tagIds, tag.id] } : d)),
+          );
+          for (const id of selectedDrawings) {
+            const d = drawings.find((x) => x.id === id);
+            if (d) await updateDrawingTags(id, [...d.tagIds, tag.id]);
+          }
         }
 
-        setPrevMiddleCategory(activeCategory);
-        enterCategory({ kind: 'tag', id: tag.id }, false);
+        if (viewLevel === 'middle') {
+          setPrevMiddleCategory(activeCategory);
+          enterCategory({ kind: 'tag', id: tag.id }, false);
+        }
       }
     },
-    [user, getSelectedMiddleItems, activeCategory, enterCategory, drawings],
+    [user, viewLevel, middleItems, middleSelectedKeys, activeCategory, enterCategory, drawings],
   );
 
-  // Escape hierarchy: Tagging Mode -> Modals -> Multi-Selection -> Up a level!
+  // Escape hierarchy: Tagging -> Modals -> Bottom -> Multi-Selection -> Middle to Top -> Top clear selection
   const handleEscape = useCallback(() => {
     if (taggingOpen) {
       setTaggingOpen(false);
@@ -1324,10 +1378,6 @@ export default function App() {
     }
     if (showMiddleCreateModal) {
       setShowMiddleCreateModal(false);
-      return;
-    }
-    if (topCreatingKind) {
-      setTopCreatingKind(null);
       return;
     }
     if (ingestOpen) {
@@ -1340,36 +1390,30 @@ export default function App() {
     }
 
     if (viewLevel === 'bottom') {
-      // Escaping to Middle View keeps the image current!
       setViewLevel('middle');
-      window.requestAnimationFrame(() => middleScrollToIndexRef.current(middleCurrentIndex));
+      return;
+    }
+
+    if (middleSelectedKeys.size > 1 || mobileCtrlArmed || mobileShiftArmed) {
+      const cur = middleItems[middleCurrentIndex];
+      setMiddleSelectedKeys(cur ? new Set([cur.key]) : new Set());
+      setMobileCtrlArmed(false);
+      setMobileShiftArmed(false);
       return;
     }
 
     if (viewLevel === 'middle') {
-      if (middleSelectedKeys.size > 1 || mobileCtrlArmed || mobileShiftArmed) {
-        const cur = middleItems[middleCurrentIndex];
-        setMiddleSelectedKeys(cur ? new Set([cur.key]) : new Set());
-        setMobileCtrlArmed(false);
-        setMobileShiftArmed(false);
-        return;
-      }
-      // Escaping from Middle View to Top View keeps that tag/collection/all/trash as current!
-      const returnKey = categoryToTopKey(activeCategory);
-      setTopCurrentKey(returnKey);
-      setTopSelectedKeys(new Set([returnKey]));
-      setViewLevel('top');
-      window.requestAnimationFrame(() => topScrollToKeyRef.current(returnKey));
+      goTop();
       return;
     }
 
-    if (viewLevel === 'top' && topSelectedKeys.size > 1) {
-      setTopSelectedKeys(new Set([topCurrentKey]));
+    if (viewLevel === 'top' && middleSelectedKeys.size > 0) {
+      setMiddleSelectedKeys(new Set());
+      setShiftAnchorIndex(null);
     }
   }, [
     taggingOpen,
     showMiddleCreateModal,
-    topCreatingKind,
     ingestOpen,
     cloudflareOpen,
     viewLevel,
@@ -1378,12 +1422,10 @@ export default function App() {
     mobileCtrlArmed,
     mobileShiftArmed,
     middleItems,
-    activeCategory,
-    topSelectedKeys.size,
-    topCurrentKey,
+    goTop,
   ]);
 
-  // Enter action (does nothing on multi-selection outside Tagging Mode!)
+  // Enter action
   const handleEnter = useCallback(() => {
     if (taggingOpen) {
       const total = activeTagsSorted.length;
@@ -1394,15 +1436,8 @@ export default function App() {
       return;
     }
 
-    if (viewLevel === 'top') {
-      if (topSelectedKeys.size > 1) return;
-      const item = topItemsRef.current.find((i) => i.key === topCurrentKey);
-      if (item) enterCategory(item.category);
-      return;
-    }
-
-    if (viewLevel === 'middle') {
-      if (middleSelectedKeys.size > 1) return; // Enter does nothing to a multiselection!
+    if (viewLevel === 'top' || viewLevel === 'middle') {
+      if (middleSelectedKeys.size > 1) return;
       if (middleCurrentIndex < 0) return;
       enterBottomAtIndex(middleCurrentIndex);
     }
@@ -1412,101 +1447,118 @@ export default function App() {
     activeTagIndex,
     applyTagToggle,
     viewLevel,
-    topSelectedKeys.size,
-    topCurrentKey,
-    enterCategory,
     middleSelectedKeys.size,
     middleCurrentIndex,
     enterBottomAtIndex,
   ]);
 
-  // Trigger 'n' (new collection/tag)
-  const handleTriggerNew = useCallback(() => {
-    if (viewLevel === 'top') {
-      const curItem = topItemsRef.current.find((i) => i.key === topCurrentKey);
-      if (curItem?.col === 2) setTopCreatingKind('tag');
-      else setTopCreatingKind('collection');
-    } else if (viewLevel === 'middle') {
-      setShowMiddleCreateModal(true);
-    }
-  }, [viewLevel, topCurrentKey]);
-
   // Select All (Ctrl+A / Scan)
   const handleSelectAll = useCallback(() => {
-    if (viewLevel === 'middle') {
-      setMiddleSelectedKeys(new Set(middleItems.map((i) => i.key)));
-    } else if (viewLevel === 'top') {
-      setTopSelectedKeys(new Set(topItemsRef.current.map((i) => i.key)));
-    }
-  }, [viewLevel, middleItems]);
+    const selectableKeys = middleItems
+      .filter((i) => i.itemType !== 'create-collection' && i.itemType !== 'create-tag')
+      .map((i) => i.key);
+    setMiddleSelectedKeys(new Set(selectableKeys));
+  }, [middleItems]);
 
-  // Navigate Top View by column (u/i, ←/→) or row (j/k, ↑/↓)
-  const navigateTop = useCallback(
-    (axis: 'col' | 'row', delta: -1 | 1) => {
-      const items = topItemsRef.current;
-      if (items.length === 0) return;
-      const cur = items.find((i) => i.key === topCurrentKey) || items[0];
-
-      let target: TopGridItem | undefined;
-      if (axis === 'col') {
-        const nextCol = Math.max(0, Math.min(2, cur.col + delta)) as 0 | 1 | 2;
-        const inCol = items.filter((i) => i.col === nextCol);
-        if (inCol.length > 0) {
-          target = inCol.reduce((best, cand) =>
-            Math.abs(cand.row - cur.row) < Math.abs(best.row - cur.row) ? cand : best,
-          );
-        }
-      } else {
-        const inCol = items.filter((i) => i.col === cur.col);
-        const curPos = inCol.findIndex((i) => i.key === cur.key);
-        const nextPos = Math.max(0, Math.min(inCol.length - 1, curPos + delta));
-        target = inCol[nextPos];
-      }
-
-      if (target) {
-        setTopCurrentKey(target.key);
-        setTopSelectedKeys((prev) => (prev.size > 1 ? prev : new Set([target!.key])));
-        topScrollToKeyRef.current(target.key);
-      }
-    },
-    [topCurrentKey],
-  );
-
-  // Navigate Bottom View (1 image at a time)
+  // Navigate Bottom View (1 drawing at a time)
   const navigateBottom = useCallback(
     (delta: -1 | 1) => {
       if (middleItems.length === 0) return;
-      const next = Math.max(0, Math.min(middleItems.length - 1, middleCurrentIndex + delta));
-      const item = middleItems[next];
-      if (!item || item.itemType !== 'drawing') return;
-      setMiddleCurrentIndex(next);
-      setMiddleSelectedKeys(new Set([item.key]));
+      let idx = middleCurrentIndex + delta;
+      while (idx >= 0 && idx < middleItems.length) {
+        const item = middleItems[idx];
+        if (item && item.itemType === 'drawing') {
+          setMiddleCurrentIndex(idx);
+          setMiddleSelectedKeys(new Set([item.key]));
+          return;
+        }
+        idx += delta;
+      }
     },
     [middleItems, middleCurrentIndex],
   );
 
-  // 2-Finger Pinch-Zoom Navigation (both touchscreen & trackpad/wheel)
+  // Discrete 'l' shortcut: silently adds current/selected drawing(s) to 'liked' collection
+  const handleAddToLiked = useCallback(async () => {
+    if (!user || viewLevel === 'top') return;
+    const selectedIds = getSelectedMiddleItems()
+      .map((it) => it.drawing?.id)
+      .filter((id): id is string => Boolean(id));
+    if (selectedIds.length === 0) return;
+
+    const existingLiked = collections.find(
+      (c) => !c.trashed && !c.locked && c.name.toLowerCase() === 'liked',
+    );
+
+    if (!existingLiked) {
+      const now = Date.now();
+      const newCol: ArchiveCollection = {
+        id: makeId('col'),
+        ownerId: user.uid,
+        name: 'liked',
+        drawingIds: Array.from(new Set(selectedIds)),
+        locked: false,
+        isAiSuggested: false,
+        trashed: false,
+        trashedAt: 0,
+        lastViewedAt: now,
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+      setCollections((prev) => [newCol, ...prev]);
+      await createCollectionDoc(newCol);
+      pushUndo({
+        label: 'like',
+        undo: async () => {
+          setCollections((prev) => prev.filter((c) => c.id !== newCol.id));
+          await permanentlyDeleteCollectionDoc(newCol.id);
+        },
+        redo: async () => {
+          setCollections((prev) => [newCol, ...prev]);
+          await createCollectionDoc(newCol);
+        },
+      });
+      return;
+    }
+
+    const toAdd = selectedIds.filter((id) => !existingLiked.drawingIds.includes(id));
+    if (toAdd.length === 0) return;
+
+    const prevIds = [...existingLiked.drawingIds];
+    const nextIds = [...prevIds, ...toAdd];
+    setCollections((prev) =>
+      prev.map((c) => (c.id === existingLiked.id ? { ...c, drawingIds: nextIds } : c)),
+    );
+    await updateCollectionField(existingLiked.id, { drawingIds: nextIds });
+    pushUndo({
+      label: 'like',
+      undo: async () => {
+        setCollections((prev) =>
+          prev.map((c) => (c.id === existingLiked.id ? { ...c, drawingIds: prevIds } : c)),
+        );
+        await updateCollectionField(existingLiked.id, { drawingIds: prevIds });
+      },
+      redo: async () => {
+        setCollections((prev) =>
+          prev.map((c) => (c.id === existingLiked.id ? { ...c, drawingIds: nextIds } : c)),
+        );
+        await updateCollectionField(existingLiked.id, { drawingIds: nextIds });
+      },
+    });
+  }, [user, viewLevel, getSelectedMiddleItems, collections, pushUndo]);
+
+  // 2-Finger Pinch-Zoom Navigation
   usePinchZoom({
     enabled: Boolean(user) && !ingestOpen && !cloudflareOpen && !showMiddleCreateModal,
     onZoomOut: () => {
-      if (viewLevel === 'bottom' || viewLevel === 'middle') {
-        handleEscape();
+      if (viewLevel === 'bottom') {
+        setViewLevel('middle');
+      } else if (viewLevel === 'middle') {
+        goTop();
       }
     },
     onZoomIn: (targetEl) => {
-      if (viewLevel === 'top') {
-        const kind = targetEl?.dataset.zoomKind;
-        const id = targetEl?.dataset.zoomId || '';
-        if (kind === 'all' || kind === 'trash') {
-          enterCategory({ kind });
-          return;
-        }
-        if ((kind === 'collection' || kind === 'tag') && id) {
-          enterCategory({ kind, id });
-          return;
-        }
-        handleEnter();
-      } else if (viewLevel === 'middle') {
+      if (viewLevel === 'top' || viewLevel === 'middle') {
         const idxStr = targetEl?.dataset.zoomIndex;
         if (idxStr !== undefined) {
           const parsed = Number(idxStr);
@@ -1522,7 +1574,7 @@ export default function App() {
     },
   });
 
-  // Global keyboard handler
+  // Global keyboard handler (Top Level uses exact same Middle View u/i/j/k navigation)
   useEffect(() => {
     if (!user) return;
 
@@ -1574,7 +1626,7 @@ export default function App() {
         return;
       }
 
-      // Delete / Backspace (Ctrl+Delete moves straight to Trash!)
+      // Delete / Backspace (Ctrl+Delete moves straight to Trash)
       if (key === 'Delete' || key === 'Backspace') {
         e.preventDefault();
         void handleDelete(ctrl);
@@ -1606,7 +1658,7 @@ export default function App() {
         return;
       }
 
-      // 'v' toggle previous Middle View (ONLY in Middle View!)
+      // 'v' toggle previous Middle View
       if (lower === 'v' && !ctrl && viewLevel === 'middle') {
         e.preventDefault();
         handleToggleLastMiddleView();
@@ -1616,11 +1668,11 @@ export default function App() {
       // 'n' create new collection/tag
       if (lower === 'n' && !ctrl && (viewLevel === 'top' || viewLevel === 'middle')) {
         e.preventDefault();
-        handleTriggerNew();
+        openCreateModal('collection');
         return;
       }
 
-      // Vim-style clipboard shortcuts: y (yank/copy), d (cut), p (paste)
+      // Vim-style clipboard shortcuts
       if (lower === 'y' && !ctrl) {
         e.preventDefault();
         handleCopy();
@@ -1637,7 +1689,14 @@ export default function App() {
         return;
       }
 
-      // Directional navigation: u/i, j/k, and duplicate Arrow keys
+      // Discrete 'l' shortcut: add current/selected drawing(s) to 'liked' collection
+      if (lower === 'l' && !ctrl && !taggingOpen && (viewLevel === 'middle' || viewLevel === 'bottom')) {
+        e.preventDefault();
+        void handleAddToLiked();
+        return;
+      }
+
+      // Directional navigation
       const isNavKey =
         lower === 'u' ||
         lower === 'i' ||
@@ -1658,37 +1717,37 @@ export default function App() {
         return;
       }
 
-      if (viewLevel === 'top') {
-        // Top View: u/i (& ←/→) = columns, j/k (& ↑/↓) = rows
-        if (lower === 'u' || key === 'ArrowLeft') navigateTop('col', -1);
-        else if (lower === 'i' || key === 'ArrowRight') navigateTop('col', 1);
-        else if (lower === 'j' || key === 'ArrowUp') navigateTop('row', -1);
-        else if (lower === 'k' || key === 'ArrowDown') navigateTop('row', 1);
-        return;
-      }
-
-      if (viewLevel === 'middle') {
-        // Middle View: opposite of Top -> u/i (& ↑/↓) = rows, j/k (& ←/→) = columns
-        const cols = middleMeasureColsRef.current();
+      if (viewLevel === 'top' || viewLevel === 'middle') {
         const useShift = shift || mobileShiftArmed;
         const useCtrl = ctrl || mobileCtrlArmed;
 
         if (lower === 'j' || key === 'ArrowLeft') {
+          middleDesiredColXRef.current = null;
           navigateMiddleTo(middleCurrentIndex - 1, useShift, useCtrl);
         } else if (lower === 'k' || key === 'ArrowRight') {
+          middleDesiredColXRef.current = null;
           navigateMiddleTo(middleCurrentIndex + 1, useShift, useCtrl);
         } else if (lower === 'u' || key === 'ArrowUp') {
-          if (middleCurrentIndex <= 0) navigateMiddleTo(-1, useShift, useCtrl);
-          else navigateMiddleTo(Math.max(-1, middleCurrentIndex - cols), useShift, useCtrl);
+          const { nextIndex, colX } = middleStepRowRef.current(
+            middleCurrentIndex,
+            -1,
+            middleDesiredColXRef.current,
+          );
+          middleDesiredColXRef.current = colX;
+          navigateMiddleTo(nextIndex, useShift, useCtrl);
         } else if (lower === 'i' || key === 'ArrowDown') {
-          if (middleCurrentIndex === -1) navigateMiddleTo(0, useShift, useCtrl);
-          else navigateMiddleTo(middleCurrentIndex + cols, useShift, useCtrl);
+          const { nextIndex, colX } = middleStepRowRef.current(
+            middleCurrentIndex,
+            1,
+            middleDesiredColXRef.current,
+          );
+          middleDesiredColXRef.current = colX;
+          navigateMiddleTo(nextIndex, useShift, useCtrl);
         }
         return;
       }
 
       if (viewLevel === 'bottom') {
-        // Bottom View: redundant 2 directions (prev / next)
         if (lower === 'u' || lower === 'j' || key === 'ArrowLeft' || key === 'ArrowUp') {
           navigateBottom(-1);
         } else {
@@ -1718,8 +1777,8 @@ export default function App() {
     handleEscape,
     handleEnter,
     handleToggleLastMiddleView,
-    handleTriggerNew,
-    navigateTop,
+    openCreateModal,
+    handleAddToLiked,
     navigateMiddleTo,
     navigateBottom,
   ]);
@@ -1752,14 +1811,14 @@ export default function App() {
   if (!user) {
     return (
       <div className="min-h-screen flex flex-col bg-[var(--bg)] text-[var(--fg)]">
-        <header className="h-11 px-4 flex items-center justify-end border-b border-[var(--border)]">
+        <header className="h-11 flex items-center justify-end">
           <button
             type="button"
             onClick={() => setIsDark((d) => !d)}
             aria-label="Toggle light and dark theme"
-            className="p-1.5 hover:bg-[var(--surface)] cursor-pointer"
+            className="w-11 h-11 flex items-center justify-center hover:opacity-60 cursor-pointer"
           >
-            <Eclipse size={17} />
+            <Eclipse size={18} />
           </button>
         </header>
         <main className="flex-1 flex items-center justify-center p-6">
@@ -1779,7 +1838,7 @@ export default function App() {
                   setAuthError(err instanceof Error ? err.message : String(err));
                 }
               }}
-              className="px-4 py-2.5 text-sm font-medium border border-[var(--fg)] hover:bg-[var(--fg)] hover:text-[var(--bg)] transition-colors cursor-pointer"
+              className="px-4 py-2.5 text-sm font-medium border border-[var(--fg)] hover:bg-[var(--fg)] hover:text-[var(--bg)] cursor-pointer"
             >
               Sign in with Google
             </button>
@@ -1795,131 +1854,89 @@ export default function App() {
       ? middleItems[middleCurrentIndex]?.drawing ?? null
       : null;
 
-  const selectedDownloadCount = getSelectedMiddleItems().filter(
-    (it) => it.itemType === 'drawing',
-  ).length;
+  const drawingOnlyItems = middleItems.filter((it) => it.itemType === 'drawing');
+  const bottomDrawingPos = currentBottomDrawing
+    ? Math.max(0, drawingOnlyItems.findIndex((it) => it.id === currentBottomDrawing.id))
+    : 0;
 
-  // Context-aware mobile HUD flags
-  const canEscape =
-    taggingOpen ||
-    showMiddleCreateModal ||
-    Boolean(topCreatingKind) ||
-    viewLevel !== 'top' ||
-    topSelectedKeys.size > 1;
-  const canEnter =
-    taggingOpen ||
-    (viewLevel === 'top' && topSelectedKeys.size <= 1) ||
-    (viewLevel === 'middle' && middleSelectedKeys.size <= 1 && middleCurrentIndex >= 0);
+  const selectedDownloadCount =
+    viewLevel === 'top'
+      ? 0
+      : getSelectedMiddleItems().filter((it) => it.itemType === 'drawing').length;
+
   const canCopy =
-    (viewLevel === 'middle' || viewLevel === 'bottom') && selectedDownloadCount > 0;
-  const canCut = canCopy && !isLockedOriginal && activeCategory.kind !== 'trash';
+    viewLevel === 'top'
+      ? getSelectedMiddleItems().some((it) => it.itemType === 'collection' || it.itemType === 'tag')
+      : selectedDownloadCount > 0;
+  const canCut =
+    viewLevel === 'middle' && canCopy && !isLockedOriginal && activeCategory.kind !== 'trash';
   const canPaste =
     Boolean(clipboard && clipboard.ids.length > 0) &&
-    !(viewLevel !== 'top' && isLockedOriginal) &&
-    activeCategory.kind !== 'trash';
+    !(viewLevel === 'middle' && (isLockedOriginal || activeCategory.kind === 'trash'));
   const canDelete =
-    (viewLevel === 'top' &&
-      (topCurrentKey.startsWith('collection:') || topCurrentKey.startsWith('tag:'))) ||
-    ((viewLevel === 'middle' || viewLevel === 'bottom') &&
-      getSelectedMiddleItems().length > 0 &&
-      !isLockedOriginal);
-  const canCtrlDelete =
-    (viewLevel === 'middle' || viewLevel === 'bottom') &&
-    (activeCategory.kind === 'collection' || activeCategory.kind === 'tag') &&
-    selectedDownloadCount > 0;
+    viewLevel === 'top'
+      ? getSelectedMiddleItems().some(
+          (it) =>
+            (it.itemType === 'collection' &&
+              !it.collection?.locked &&
+              it.id !== SYNTHETIC_ORIGINAL_ID) ||
+            it.itemType === 'tag',
+        )
+      : getSelectedMiddleItems().length > 0 && !isLockedOriginal;
+
+  const hasPrevMiddleView = Boolean(prevMiddleCategory);
+
+  const topBarNode = (
+    <TopBar
+      viewLevel={viewLevel}
+      activeCategory={activeCategory}
+      collections={collections}
+      tags={tags}
+      selectedCount={selectedDownloadCount}
+      isDark={isDark}
+      shiftLeftForMobileViewKey={mobileKeyboardOpen && viewLevel === 'middle' && hasPrevMiddleView}
+      onGoTop={() => goTop()}
+      onSelectOriginal={openOriginalCollection}
+      onSelectCategory={(cat) => enterCategory(cat)}
+      onCreateCategory={(kind) => openCreateModal(kind)}
+      onDownloadSelected={() => void handleDownloadSelected()}
+      onToggleTheme={() => setIsDark((d) => !d)}
+      onOpenIngest={() => setIngestOpen(true)}
+      onOpenCloudflare={() => setCloudflareOpen(true)}
+      onSignOut={() => void signOut(auth)}
+    />
+  );
+
+  const gridInstanceKey =
+    viewLevel === 'top'
+      ? 'top'
+      : `${activeCategory.kind}:${activeCategory.id || ''}`;
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[var(--bg)] text-[var(--fg)] overflow-hidden">
-      {/* Shared Top Bar in BOTH Middle View and Bottom View (includes Download & Eclipse) */}
-      {(viewLevel === 'middle' || viewLevel === 'bottom') && (
-        <TopBar
-          activeCategory={activeCategory}
-          collections={collections}
-          tags={tags}
-          selectedCount={selectedDownloadCount}
-          isDark={isDark}
-          onSelectCategory={(cat) => enterCategory(cat)}
-          onGoTop={() => {
-            const returnKey = categoryToTopKey(activeCategory);
-            setTopCurrentKey(returnKey);
-            setTopSelectedKeys(new Set([returnKey]));
-            setViewLevel('top');
-          }}
-          onDownloadSelected={() => void handleDownloadSelected()}
-          onToggleTheme={() => setIsDark((d) => !d)}
-        />
-      )}
+      {/* Top & Middle View Top Bar (transparent, non-fixed, hover dropdowns, flush left/right sets) */}
+      {viewLevel !== 'bottom' && topBarNode}
 
-      {viewLevel === 'top' ? (
-        <TopView
-          drawings={drawings}
-          collections={collections}
-          tags={tags}
-          meta={meta}
-          coverSeed={coverSeed}
-          currentKey={topCurrentKey}
-          selectedKeys={topSelectedKeys}
-          creatingKind={topCreatingKind}
-          isDark={isDark}
-          onCurrentKeyChange={(key) => {
-            setTopCurrentKey(key);
-            setTopSelectedKeys((prev) => (prev.size > 1 ? prev : new Set([key])));
-          }}
-          onEnterCategory={(cat) => enterCategory(cat)}
-          onRenameCollection={async (id, name) => {
-            setCollections((prev) => prev.map((c) => (c.id === id ? { ...c, name } : c)));
-            await updateCollectionField(id, { name });
-          }}
-          onRenameTag={async (id, name) => {
-            setTags((prev) => prev.map((t) => (t.id === id ? { ...t, name } : t)));
-            await updateTagField(id, { name });
-          }}
-          onCommitCreate={(kind, name) => void handleTopCommitCreate(kind, name)}
-          onCancelCreate={() => setTopCreatingKind(null)}
-          onOpenIngest={() => setIngestOpen(true)}
-          onOpenCloudflare={() => setCloudflareOpen(true)}
-          onToggleTheme={() => setIsDark((d) => !d)}
-          onSignOut={() => void signOut(auth)}
-          registerScrollToKey={(fn) => {
-            topScrollToKeyRef.current = fn;
-          }}
-          onItemsComputed={(items) => {
-            topItemsRef.current = items;
-          }}
-        />
-      ) : viewLevel === 'middle' ? (
+      {viewLevel === 'top' || viewLevel === 'middle' ? (
         <MiddleView
+          key={gridInstanceKey}
+          isTopLevel={viewLevel === 'top'}
           activeCategory={activeCategory}
-          categoryTitle={categoryTitle}
           isLockedOriginal={isLockedOriginal}
           items={middleItems}
           allDrawings={drawings}
           meta={meta}
           coverSeed={coverSeed}
-          pageIndex={middlePageIndex}
-          pageSize={middlePageSize}
           currentIndex={middleCurrentIndex}
           selectedKeys={middleSelectedKeys}
           permanentlyDeleted={permanentlyDeleted}
           showCreateModal={showMiddleCreateModal}
-          onPageChange={(p) => {
-            setMiddlePageIndex(p);
-            const firstOnPage = p * middlePageSize;
-            setMiddleCurrentIndex(firstOnPage);
-            if (middleItems[firstOnPage]) {
-              setMiddleSelectedKeys((prev) =>
-                prev.size > 1 ? prev : new Set([middleItems[firstOnPage].key]),
-              );
-            }
-          }}
-          onPageSizeChange={(sz) => {
-            setMiddlePageSize(sz);
-            setMiddlePageIndex(0);
-          }}
+          initialCreateKind={createModalKind}
           onScrollCurrentIndex={handleMiddleScrollCurrent}
           onClickItem={handleMiddleClickItem}
+          onDoubleClickItem={(idx) => enterBottomAtIndex(idx)}
           onLongHoldItem={(idx) => enterBottomAtIndex(idx)}
-          onReshuffleAll={() => setAllShuffleSeed(Math.floor(Math.random() * 1_000_000))}
+          onClearSelection={handleClearSelection}
           onEmptyTrash={() => void handleEmptyTrash()}
           onPrunePermanentlyDeleted={(id) => {
             setPermanentlyDeleted((prev) => prev.filter((r) => r.id !== id));
@@ -1933,14 +1950,18 @@ export default function App() {
           registerMeasureCols={(fn) => {
             middleMeasureColsRef.current = fn;
           }}
+          registerStepRow={(fn) => {
+            middleStepRowRef.current = fn;
+          }}
         />
       ) : (
         <BottomView
           drawing={currentBottomDrawing}
-          index={Math.max(0, middleCurrentIndex)}
-          total={middleItems.length}
+          index={bottomDrawingPos}
+          total={drawingOnlyItems.length}
           tags={tags}
           meta={meta}
+          header={topBarNode}
           onNavigate={navigateBottom}
           onRemoveTag={(drawingId, tagId) => void applyTagToggle(tagId, true, drawingId)}
         />
@@ -1957,43 +1978,35 @@ export default function App() {
         onClose={() => setTaggingOpen(false)}
       />
 
-      {/* 7-Row Context-Aware Lucide Mobile HUD */}
+      {/* Flush Mobile HUD (bottom-left Keyboard toggle activates View, Tag, Undo, Redo, Select All, ctrl/shift, clipboard) */}
       <MobileHud
         viewLevel={viewLevel}
-        activeCategory={activeCategory}
-        isLockedOriginal={isLockedOriginal}
-        canEscape={canEscape}
+        keyboardOpen={mobileKeyboardOpen}
+        hasPrevMiddleView={hasPrevMiddleView}
         canUndo={undoStack.length > 0}
         canRedo={redoStack.length > 0}
-        hasPrevMiddleView={Boolean(prevMiddleCategory)}
-        canEnter={canEnter}
-        canSelectAll={viewLevel === 'middle' && middleItems.length > 0}
-        canCreateNew={viewLevel === 'top' || viewLevel === 'middle'}
+        canSelectAll={middleItems.some(
+          (i) => i.itemType !== 'create-collection' && i.itemType !== 'create-tag',
+        )}
         canCopy={canCopy}
         canCut={canCut}
         canPaste={canPaste}
         canDelete={canDelete}
-        canCtrlDelete={canCtrlDelete}
         ctrlArmed={mobileCtrlArmed}
         shiftArmed={mobileShiftArmed}
         taggingOpen={taggingOpen}
-        onEscape={handleEscape}
-        onUndo={() => void handleUndo()}
-        onRedo={() => void handleRedo()}
+        onToggleKeyboard={() => setMobileKeyboardOpen((o) => !o)}
         onToggleLastView={handleToggleLastMiddleView}
         onToggleTagMode={() => setTaggingOpen((o) => !o)}
-        onEnter={handleEnter}
+        onUndo={() => void handleUndo()}
+        onRedo={() => void handleRedo()}
         onSelectAll={handleSelectAll}
-        onCreateNew={handleTriggerNew}
         onCopy={handleCopy}
         onCut={() => void handleCut()}
         onPaste={() => void handlePaste()}
         onDelete={() => void handleDelete(false)}
-        onCtrlDelete={() => void handleDelete(true)}
         onToggleCtrl={() => setMobileCtrlArmed((v) => !v)}
         onToggleShift={() => setMobileShiftArmed((v) => !v)}
-        onBottomPrev={() => navigateBottom(-1)}
-        onBottomNext={() => navigateBottom(1)}
       />
 
       {/* Import, Duplicate Scan & Gemini AI Drawer */}
@@ -2062,12 +2075,6 @@ export default function App() {
         }}
       />
 
-      {/* Subtle transient feedback toast */}
-      {toast && (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 px-3 py-1.5 text-xs font-mono bg-[var(--fg)] text-[var(--bg)] pointer-events-none select-none">
-          {toast}
-        </div>
-      )}
     </div>
   );
 }

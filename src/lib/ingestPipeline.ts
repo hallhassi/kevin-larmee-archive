@@ -187,7 +187,7 @@ export async function ingestRawFiles(params: {
     });
 
     try {
-      const processed = await runImageWorker(item.blob, 'ingest', 150, 500);
+      const processed = await runImageWorker(item.blob, 'ingest', 150, 1280);
       const shaPrefix = processed.sha256Prefix || makeId('img').slice(0, 20);
       const dHash = processed.dHash || '';
       const width = processed.width || 0;
@@ -241,7 +241,7 @@ export async function ingestRawFiles(params: {
 
       const r2Key = buildSafeR2Key(shaPrefix, originalFilename);
 
-      // Cache 150px thumb, 500px preview, and local original in IndexedDB
+      // Cache 150px thumb, 1280px preview, and local original in IndexedDB
       if (processed.thumbBlob) {
         await putThumbnailBlob({
           id: docId,
@@ -258,6 +258,7 @@ export async function ingestRawFiles(params: {
           blob: processed.preview500Blob,
           width,
           height,
+          targetWidth: 1280,
           dHash,
           cachedAt: Date.now(),
         });
