@@ -275,6 +275,27 @@ export async function updateDrawingTags(drawingId: string, tagIds: string[], aiA
   }
 }
 
+export async function updateDrawingDimensionsBatch(
+  entries: Array<{ id: string; width: number; height: number }>,
+): Promise<void> {
+  if (entries.length === 0) return;
+  try {
+    for (let i = 0; i < entries.length; i += 400) {
+      const batch = writeBatch(db);
+      for (const entry of entries.slice(i, i + 400)) {
+        batch.update(doc(db, 'drawings', entry.id), {
+          width: Math.max(0, Math.round(entry.width)),
+          height: Math.max(0, Math.round(entry.height)),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, 'drawings');
+  }
+}
+
 export async function updateDrawingsTrashState(
   drawingIds: string[],
   trashed: boolean,

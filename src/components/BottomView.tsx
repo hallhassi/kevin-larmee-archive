@@ -15,6 +15,7 @@ interface BottomViewProps {
   total: number;
   tags: ArchiveTag[];
   meta: ArchiveMeta | null;
+  isOversize?: boolean;
   header?: React.ReactNode;
   onNavigate: (delta: -1 | 1) => void;
   onRemoveTag: (drawingId: string, tagId: string) => void;
@@ -26,12 +27,13 @@ export function BottomView({
   total,
   tags,
   meta,
+  isOversize = false,
   header,
   onNavigate,
   onRemoveTag,
 }: BottomViewProps) {
   const [previewSrc, setPreviewSrc] = useState<string | null>(() =>
-    drawing ? getMemoryPreview500Url(drawing.id) : null,
+    drawing && !isOversize ? getMemoryPreview500Url(drawing.id) : null,
   );
   const [originalHref, setOriginalHref] = useState<string | null>(() =>
     drawing ? getOriginalR2Url(drawing, meta) : null,
@@ -66,6 +68,11 @@ export function BottomView({
       setOriginalHref(null);
     }
 
+    if (isOversize) {
+      setPreviewSrc(null);
+      return;
+    }
+
     const memPreview = getMemoryPreview500Url(drawing.id);
     setPreviewSrc(memPreview);
 
@@ -98,7 +105,7 @@ export function BottomView({
       controller.abort();
       if (origObjectUrl) URL.revokeObjectURL(origObjectUrl);
     };
-  }, [drawing?.id, drawing?.r2Key, meta?.r2PublicBaseUrl, meta?.useCfTransform]);
+  }, [drawing?.id, drawing?.r2Key, meta?.r2PublicBaseUrl, meta?.useCfTransform, isOversize]);
 
   if (!drawing) {
     return (
@@ -145,16 +152,20 @@ export function BottomView({
     >
       {/* Full-viewport centered image stage (exact 100vh with floating controls; zero loading placeholder) */}
       <div className="min-h-screen w-full flex items-center justify-center p-6">
-        {previewSrc && (
-          <div className="outline-current inline-flex items-center justify-center max-w-full">
-            <img
-              src={previewSrc}
-              alt={drawing.originalFilename}
-              draggable={false}
-              referrerPolicy="no-referrer"
-              className="max-w-[92vw] max-h-[86vh] w-auto h-auto object-contain block"
-            />
-          </div>
+        {isOversize ? (
+          <div className="w-[60vw] h-[60vh] invisible" aria-hidden="true" />
+        ) : (
+          previewSrc && (
+            <div className="outline-current inline-flex items-center justify-center max-w-full">
+              <img
+                src={previewSrc}
+                alt={drawing.originalFilename}
+                draggable={false}
+                referrerPolicy="no-referrer"
+                className="max-w-[92vw] max-h-[86vh] w-auto h-auto object-contain block"
+              />
+            </div>
+          )
         )}
       </div>
 

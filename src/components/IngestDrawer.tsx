@@ -7,13 +7,18 @@ import {
   type IngestProgress,
 } from '../lib/ingestPipeline';
 import { blobToBase64, resolveThumbnailBlob } from '../lib/workerClient';
-import { getPreview500Url } from '../lib/r2Urls';
+import { getOriginalR2Url, getThumbUrl } from '../lib/r2Urls';
+import {
+  CLOUDFLARE_MAX_PIXEL_AREA,
+  probeRemoteImageDimensions,
+} from '../lib/imageDimensions';
 import {
   createDrawingDocsBatch,
   createTagDoc,
   makeId,
   sanitizeDocId,
   updateArchiveMetaDoc,
+  updateDrawingDimensionsBatch,
   updateDrawingTags,
 } from '../lib/archiveService';
 import { formatBytes } from '../lib/formatters';
@@ -64,7 +69,14 @@ export function IngestDrawer({
   if (!open) return null;
 
   const activeDrawings = drawings.filter((d) => !d.trashed);
-  const untaggedCount = activeDrawings.filter((d) => !d.aiAnalyzed).length;
+  const oversizeTagId =
+    tags.find((t) => !t.trashed && t.name.toLowerCase() === 'oversize')?.id ?? null;
+  const visibleActiveDrawings = activeDrawings.filter(
+    (d) =>
+      !(oversizeTagId !== null && d.tagIds.includes(oversizeTagId)) &&
+      !(d.width > 0 && d.height > 0 && d.width * d.height > CLOUDFLARE_MAX_PIXEL_AREA),
+  );
+  const untaggedCount = visibleActiveDrawings.filter((d) => !d.aiAnalyzed).length;
 
   const handleFileSelection = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -209,8 +221,8 @@ export function IngestDrawer({
 
   const handleGeminiAutoTag = async (onlyUntagged: boolean) => {
     const targets = onlyUntagged
-      ? activeDrawings.filter((d) => !d.aiAnalyzed)
-      : activeDrawings;
+      ? visibleActiveDrawings.filter((d) => !d.aiAnalyzed)
+      : visibleActiveDrawings;
     if (targets.length === 0) {
       setAiStatus('All active drawings have already been analyzed.');
       return;
@@ -234,7 +246,12 @@ export function IngestDrawer({
 
         const payloadItems = [];
         for (const d of chunk) {
-          const thumbBlob = await resolveThumbnailBlob(d.id, getPreview500Url(d, meta));
+          let thumbBlob: Blob | null = null;
+          try {
+            thumbBlob = await resolveThumbnailBlob(d.id, getThumbUrl(d, meta));
+          } catch {
+            thumbBlob = null;
+          }
           const base64 = thumbBlob ? await blobToBase64(thumbBlob) : '';
           payloadItems.push({
             id: d.id,
@@ -244,16 +261,28 @@ export function IngestDrawer({
           });
         }
 
-        const res = await fetch('/api/ai/tag-batch', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            items: payloadItems,
-            existingTags: Array.from(tagMapByName.keys()),
-          }),
-        });
+        let res: Response;
+        try {
+          res = await fetch('/api/ai/tag-batch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              items: payloadItems,
+              existingTags: Array.from(tagMapByName.keys()),
+            }),
+          });
+        } catch {
+          throw new Error(
+            'Could not reach /api/ai/tag-batch. Gemini AI tagging requires the active server on the AI Studio preview URL (static GitHub Pages has no backend).',
+          );
+        }
 
         if (!res.ok) {
+          if (res.status === 404 || res.status === 405) {
+            throw new Error(
+              'Gemini AI tagging requires the active server on the AI Studio preview URL (static GitHub Pages cannot run /api/ai routes).',
+            );
+          }
           const errBody = await res.json().catch(() => ({}));
           throw new Error(errBody?.error || `Auto-tag API returned ${res.status}`);
         }
@@ -310,7 +339,7 @@ export function IngestDrawer({
   };
 
   const handleProposeSequences = async () => {
-    if (activeDrawings.length < 2) {
+    if (visibleActiveDrawings.length < 2) {
       setErrorMessage('Import at least 2 drawings before generating sequences.');
       return;
     }
@@ -321,11 +350,18 @@ export function IngestDrawer({
 
     try {
       const tagNameById = new Map(tags.map((t) => [t.id, t.name]));
-      const sample = activeDrawings.slice(0, 48);
+      const sample = visibleActiveDrawings.slice(0, 48);
       const payload = [];
 
-      for (const d of sample) {
-        const thumbBlob = await resolveThumbnailBlob(d.id, getPreview500Url(d, meta));
+      for (let idx = 0; idx < sample.length; idx++) {
+        const d = sample[idx];
+        setAiStatus(`Preparing 300w thumbnails (${idx + 1}/${sample.length})…`);
+        let thumbBlob: Blob | null = null;
+        try {
+          thumbBlob = await resolveThumbnailBlob(d.id, getThumbUrl(d, meta));
+        } catch {
+          thumbBlob = null;
+        }
         const base64 = thumbBlob ? await blobToBase64(thumbBlob) : '';
         payload.push({
           id: d.id,
@@ -336,13 +372,27 @@ export function IngestDrawer({
         });
       }
 
-      const res = await fetch('/api/ai/sequences', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ drawings: payload }),
-      });
+      setAiStatus('Sending 300w thumbnails to Gemini to propose sequences…');
+
+      let res: Response;
+      try {
+        res = await fetch('/api/ai/sequences', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ drawings: payload }),
+        });
+      } catch {
+        throw new Error(
+          'Could not reach /api/ai/sequences. Propose Sequences requires the active server on the AI Studio preview URL (static GitHub Pages has no backend).',
+        );
+      }
 
       if (!res.ok) {
+        if (res.status === 404 || res.status === 405) {
+          throw new Error(
+            'Propose Sequences requires the active server on the AI Studio preview URL (static GitHub Pages cannot run /api/ai routes).',
+          );
+        }
         const errBody = await res.json().catch(() => ({}));
         throw new Error(errBody?.error || `Sequence API returned ${res.status}`);
       }
@@ -362,6 +412,94 @@ export function IngestDrawer({
       setProposedSequences(seqs);
       setAcceptedSeqNames(new Set());
       setAiStatus(`Proposed ${seqs.length} candidate sequence(s).`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Scan all active drawings via 64 KB header Range requests (0 Cloudflare transforms)
+  // to backfill missing pixel dimensions and tag anything >100 MP as 'oversize'
+  const handleTagOversize = async () => {
+    if (activeDrawings.length === 0) return;
+    setBusy(true);
+    setErrorMessage('');
+    setAiStatus(`Scanning ${activeDrawings.length} drawing headers for >100 MP images…`);
+
+    try {
+      const oversizeDrawings: Drawing[] = [];
+      const dimUpdates: Array<{ id: string; width: number; height: number }> = [];
+      let scanned = 0;
+      const CONCURRENCY = 10;
+
+      for (let i = 0; i < activeDrawings.length; i += CONCURRENCY) {
+        const batch = activeDrawings.slice(i, i + CONCURRENCY);
+        await Promise.all(
+          batch.map(async (d) => {
+            let w = d.width;
+            let h = d.height;
+            if (!w || !h) {
+              const origUrl = getOriginalR2Url(d, meta);
+              if (origUrl) {
+                const dims = await probeRemoteImageDimensions(origUrl);
+                if (dims) {
+                  w = dims.width;
+                  h = dims.height;
+                  dimUpdates.push({ id: d.id, width: w, height: h });
+                }
+              }
+            }
+            if (w > 0 && h > 0 && w * h > CLOUDFLARE_MAX_PIXEL_AREA) {
+              oversizeDrawings.push(d);
+            }
+          }),
+        );
+        scanned += batch.length;
+        setAiStatus(
+          `Scanned ${scanned}/${activeDrawings.length} headers (${oversizeDrawings.length} oversize >100 MP found)…`,
+        );
+      }
+
+      if (dimUpdates.length > 0) {
+        setAiStatus(`Saving dimensions for ${dimUpdates.length} drawing(s)…`);
+        await updateDrawingDimensionsBatch(dimUpdates);
+      }
+
+      let taggedCount = 0;
+      if (oversizeDrawings.length > 0) {
+        let oversizeTag = tags.find(
+          (t) => !t.trashed && t.name.toLowerCase() === 'oversize',
+        );
+        if (!oversizeTag) {
+          const now = Date.now();
+          oversizeTag = {
+            id: makeId('tag'),
+            ownerId: uid,
+            name: 'oversize',
+            trashed: false,
+            trashedAt: 0,
+            lastViewedAt: now,
+            createdAtMs: now,
+            updatedAtMs: now,
+          };
+          await createTagDoc(oversizeTag);
+        }
+
+        for (const d of oversizeDrawings) {
+          if (!d.tagIds.includes(oversizeTag.id)) {
+            await updateDrawingTags(d.id, [...d.tagIds, oversizeTag.id]);
+            taggedCount++;
+          }
+        }
+      }
+
+      await onDataUpdated();
+      setAiStatus(
+        oversizeDrawings.length > 0
+          ? `Found ${oversizeDrawings.length} oversize drawing(s) (>100 MP); tagged ${taggedCount} new with "oversize".`
+          : `Scanned ${activeDrawings.length} drawings — none exceed Cloudflare's 100 MP limit.`,
+      );
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
@@ -508,6 +646,14 @@ export function IngestDrawer({
               className="px-3 py-2 text-xs border border-[var(--fg)] hover:bg-[var(--surface)] disabled:opacity-40 cursor-pointer"
             >
               Scan Duplicates (Local)
+            </button>
+            <button
+              type="button"
+              disabled={busy || activeDrawings.length === 0}
+              onClick={() => void handleTagOversize()}
+              className="px-3 py-2 text-xs border border-[var(--fg)] hover:bg-[var(--surface)] disabled:opacity-40 cursor-pointer"
+            >
+              Tag Oversize (&gt;100 MP)
             </button>
             <button
               type="button"

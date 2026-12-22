@@ -24,6 +24,7 @@ export interface MiddleRenderItem {
   coverDrawingId?: string | null;
   label?: string;
   count?: number;
+  hiddenOversize?: boolean;
 }
 
 interface MiddleViewProps {
@@ -505,14 +506,18 @@ export function MiddleView({
         }}
         className={`w-[150px] flex flex-col items-center cursor-pointer select-none ${outlineClass}`}
       >
-        <ThumbTile
-          drawingId={thumbDrawingId}
-          preview500Url={thumbUrl}
-          alt={item.label || item.drawing?.originalFilename || item.id}
-          fit={item.itemType === 'drawing' ? 'contain' : 'cover'}
-          emptyLabel={item.label || item.drawing?.originalFilename || ''}
-          className="w-[150px] h-[150px]"
-        />
+        {item.hiddenOversize ? (
+          <div className="w-[150px] h-[150px] invisible" aria-hidden="true" />
+        ) : (
+          <ThumbTile
+            drawingId={thumbDrawingId}
+            preview500Url={thumbUrl}
+            alt={item.label || item.drawing?.originalFilename || item.id}
+            fit={item.itemType === 'drawing' ? 'contain' : 'cover'}
+            emptyLabel={item.label || item.drawing?.originalFilename || ''}
+            className="w-[150px] h-[150px]"
+          />
+        )}
         {item.itemType !== 'drawing' && (
           <div className="mt-1 w-full text-center text-xs truncate">
             {item.label}

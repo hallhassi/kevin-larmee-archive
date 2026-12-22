@@ -234,10 +234,25 @@ export default function App() {
     activeCategory.kind === 'collection' &&
     (activeCategory.id === SYNTHETIC_ORIGINAL_ID || Boolean(activeCollectionObj?.locked));
 
+  const oversizeTagId = useMemo(
+    () => tags.find((t) => !t.trashed && t.name.toLowerCase() === 'oversize')?.id ?? null,
+    [tags],
+  );
+
+  const isOversizeDrawing = useCallback(
+    (d: Drawing) =>
+      (oversizeTagId !== null && d.tagIds.includes(oversizeTagId)) ||
+      (d.width > 0 && d.height > 0 && d.width * d.height > 100_000_000),
+    [oversizeTagId],
+  );
+
   // Top Level grid items: Collections (including locked 'original') + grey '+' tile, then Tags + grey '+' tile
   const topGridItems = useMemo<MiddleRenderItem[]>(() => {
     const activeDrawings = drawings.filter((d) => !d.trashed);
     const activeDrawingIds = activeDrawings.map((d) => d.id);
+    const nonOversizeActiveIds = activeDrawings
+      .filter((d) => !isOversizeDrawing(d))
+      .map((d) => d.id);
     const byId = new Map(drawings.map((d) => [d.id, d]));
     const result: MiddleRenderItem[] = [];
 
@@ -248,8 +263,9 @@ export default function App() {
         itemType: 'collection',
         id: SYNTHETIC_ORIGINAL_ID,
         label: 'original',
-        coverDrawingId: pickRandomCoverId(activeDrawingIds, `col_original_${coverSeed}`),
+        coverDrawingId: pickRandomCoverId(nonOversizeActiveIds, `col_original_${coverSeed}`),
         count: activeDrawingIds.length,
+        hiddenOversize: activeDrawingIds.length > 0 && nonOversizeActiveIds.length === 0,
       });
     }
 
@@ -260,14 +276,21 @@ export default function App() {
             const d = byId.get(id);
             return d && !d.trashed;
           });
+      const coverCandidateIds = col.locked
+        ? nonOversizeActiveIds
+        : memberIds.filter((id) => {
+            const d = byId.get(id);
+            return d && !isOversizeDrawing(d);
+          });
       result.push({
         key: `collection:${col.id}`,
         itemType: 'collection',
         id: col.id,
         collection: col,
         label: col.name,
-        coverDrawingId: pickRandomCoverId(memberIds, `col_${col.id}_${coverSeed}`),
+        coverDrawingId: pickRandomCoverId(coverCandidateIds, `col_${col.id}_${coverSeed}`),
         count: memberIds.length,
+        hiddenOversize: memberIds.length > 0 && coverCandidateIds.length === 0,
       });
     }
 
@@ -279,8 +302,9 @@ export default function App() {
     });
 
     for (const tag of activeTagsSorted) {
-      const memberIds = activeDrawings
-        .filter((d) => d.tagIds.includes(tag.id))
+      const memberDrawings = activeDrawings.filter((d) => d.tagIds.includes(tag.id));
+      const coverCandidateIds = memberDrawings
+        .filter((d) => !isOversizeDrawing(d))
         .map((d) => d.id);
       result.push({
         key: `tag:${tag.id}`,
@@ -288,8 +312,9 @@ export default function App() {
         id: tag.id,
         tag,
         label: tag.name,
-        coverDrawingId: pickRandomCoverId(memberIds, `tag_${tag.id}_${coverSeed}`),
-        count: memberIds.length,
+        coverDrawingId: pickRandomCoverId(coverCandidateIds, `tag_${tag.id}_${coverSeed}`),
+        count: memberDrawings.length,
+        hiddenOversize: memberDrawings.length > 0 && coverCandidateIds.length === 0,
       });
     }
 
@@ -301,7 +326,7 @@ export default function App() {
     });
 
     return result;
-  }, [activeCollectionsSorted, activeTagsSorted, drawings, coverSeed]);
+  }, [activeCollectionsSorted, activeTagsSorted, drawings, coverSeed, isOversizeDrawing]);
 
   // Middle View grid items (for active collection, locked original, tag, or trash)
   const categoryItems = useMemo<MiddleRenderItem[]>(() => {
@@ -324,6 +349,7 @@ export default function App() {
         id: d.id,
         drawing: d,
         directoryPath: d.directoryPath,
+        hiddenOversize: isOversizeDrawing(d),
       }));
     }
 
@@ -339,6 +365,7 @@ export default function App() {
             id: d.id,
             drawing: d,
             directoryPath: d.directoryPath,
+            hiddenOversize: isOversizeDrawing(d),
           });
         }
       }
@@ -355,11 +382,21 @@ export default function App() {
         id: d.id,
         drawing: d,
         directoryPath: d.directoryPath,
+        hiddenOversize: isOversizeDrawing(d),
       }));
     }
 
     return [];
-  }, [activeCategory, activeCollectionObj, activeTagObj, drawings, collections, tags, coverSeed]);
+  }, [
+    activeCategory,
+    activeCollectionObj,
+    activeTagObj,
+    drawings,
+    collections,
+    tags,
+    coverSeed,
+    isOversizeDrawing,
+  ]);
 
   // Active list for whichever grid level is open (Top uses the exact same MiddleView grid & logic)
   const middleItems = viewLevel === 'top' ? topGridItems : categoryItems;
@@ -1961,6 +1998,7 @@ export default function App() {
           total={drawingOnlyItems.length}
           tags={tags}
           meta={meta}
+          isOversize={Boolean(currentBottomDrawing && isOversizeDrawing(currentBottomDrawing))}
           header={topBarNode}
           onNavigate={navigateBottom}
           onRemoveTag={(drawingId, tagId) => void applyTagToggle(tagId, true, drawingId)}
