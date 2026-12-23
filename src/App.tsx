@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
-import { Eclipse } from 'lucide-react';
 import { auth, googleProvider } from './lib/firebase';
 import {
+  checkIsApprovedUser,
   createCollectionDoc,
   createTagDoc,
   fetchAllArchiveData,
+  isOwnerEmail,
   makeId,
   permanentlyDeleteCollectionDoc,
   permanentlyDeleteDrawingDoc,
@@ -23,7 +24,11 @@ import {
   requestPersistentStorage,
 } from './lib/idbCache';
 import { deleteFromR2Worker, getPreview500Url } from './lib/r2Urls';
-import { downloadDrawings, pickRandomCoverId } from './lib/formatters';
+import {
+  downloadDrawings,
+  downloadDrawingsAsZip,
+  pickRandomCoverId,
+} from './lib/formatters';
 import { usePinchZoom } from './hooks/usePinchZoom';
 import { TopBar } from './components/TopBar';
 import { buildTrashEntries, MiddleView, type MiddleRenderItem } from './components/MiddleView';
@@ -32,6 +37,7 @@ import { TaggingOverlay } from './components/TaggingOverlay';
 import { MobileHud } from './components/MobileHud';
 import { IngestDrawer } from './components/IngestDrawer';
 import { CloudflareGuideDrawer } from './components/CloudflareGuideDrawer';
+import { ApprovedUsersDrawer } from './components/ApprovedUsersDrawer';
 import type {
   ArchiveCollection,
   ArchiveMeta,
@@ -41,6 +47,7 @@ import type {
   Drawing,
   PermanentlyDeletedRecord,
   UndoCommand,
+  UserRole,
   ViewLevel,
 } from './types/archive';
 
@@ -77,10 +84,14 @@ export default function App() {
     void requestPersistentStorage();
   }, []);
 
-  // Auth state
+  // Auth & multi-role state ('public' | 'approved' | 'owner')
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
-  const [authError, setAuthError] = useState('');
+  const [userRole, setUserRole] = useState<UserRole>('public');
+  const [roleResolved, setRoleResolved] = useState(false);
+
+  const isOwner = userRole === 'owner';
+  const canEdit = userRole === 'owner' || userRole === 'approved';
 
   // Archive data
   const [drawings, setDrawings] = useState<Drawing[]>([]);
@@ -135,9 +146,15 @@ export default function App() {
   const [taggingOpen, setTaggingOpen] = useState(false);
   const [activeTagIndex, setActiveTagIndex] = useState(0);
 
-  // Drawers
+  // Drawers & modals
   const [ingestOpen, setIngestOpen] = useState(false);
   const [cloudflareOpen, setCloudflareOpen] = useState(false);
+  const [approvedUsersOpen, setApprovedUsersOpen] = useState(false);
+  const [renameTarget, setRenameTarget] = useState<{
+    kind: 'collection' | 'tag';
+    id: string;
+    name: string;
+  } | null>(null);
 
   // Keep actions quiet (no transient clipboard/action tooltip popups)
   const flashToast = useCallback((_msg: string) => {}, []);
@@ -147,21 +164,70 @@ export default function App() {
     setRedoStack([]);
   }, []);
 
-  // Auth listener
+  // Auth listener + role resolution (Owner vs Approved Editor vs Public)
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (u) => {
+    let active = true;
+    const unsub = onAuthStateChanged(auth, async (u) => {
+      if (!active) return;
       setUser(u);
+      setRoleResolved(false);
+      let nextRole: UserRole = 'public';
+      if (u && u.emailVerified && u.email) {
+        if (isOwnerEmail(u.email)) {
+          nextRole = 'owner';
+        } else {
+          const approved = await checkIsApprovedUser(u.email);
+          if (approved) nextRole = 'approved';
+        }
+      }
+      if (!active) return;
+      setUserRole(nextRole);
+      setRoleResolved(true);
       setAuthReady(true);
     });
-    return unsub;
+    return () => {
+      active = false;
+      unsub();
+    };
   }, []);
 
+  const handleSignIn = useCallback(async () => {
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      console.error('Google sign-in failed:', err);
+    }
+  }, []);
+
+  const handleSignOut = useCallback(async () => {
+    setIngestOpen(false);
+    setCloudflareOpen(false);
+    setApprovedUsersOpen(false);
+    setRenameTarget(null);
+    setShowMiddleCreateModal(false);
+    setTaggingOpen(false);
+    setUndoStack([]);
+    setRedoStack([]);
+    setClipboard(null);
+    if (activeCategory.kind === 'trash') {
+      setViewLevel('top');
+      setActiveCategory({ kind: 'collection', id: SYNTHETIC_ORIGINAL_ID });
+    }
+    try {
+      await signOut(auth);
+    } catch (err) {
+      console.error('Sign-out failed:', err);
+    }
+  }, [activeCategory.kind]);
+
   const loadArchive = useCallback(
-    async (uid: string) => {
+    async (ownerFlag: boolean, uid: string | null) => {
       try {
         const [data, permDel] = await Promise.all([
-          fetchAllArchiveData(uid),
-          getAllPermanentlyDeletedRecords().catch(() => [] as PermanentlyDeletedRecord[]),
+          fetchAllArchiveData({ isOwner: ownerFlag, uid }),
+          ownerFlag
+            ? getAllPermanentlyDeletedRecords().catch(() => [] as PermanentlyDeletedRecord[])
+            : Promise.resolve([] as PermanentlyDeletedRecord[]),
         ]);
         setDrawings(data.drawings);
         setCollections(data.collections);
@@ -172,7 +238,7 @@ export default function App() {
         console.error('Archive load error:', err);
         setMeta((prev) =>
           prev ?? {
-            ownerId: uid,
+            ownerId: uid || 'public',
             totalImages: 0,
             totalBytes: 0,
             r2PublicBaseUrl: '',
@@ -186,11 +252,12 @@ export default function App() {
     [flashToast],
   );
 
+  // Load archive immediately for everyone (Public, Approved, Owner) -> Top View default landing
   useEffect(() => {
-    if (authReady && user) {
-      void loadArchive(user.uid);
+    if (authReady && roleResolved) {
+      void loadArchive(isOwner, user?.uid ?? null);
     }
-  }, [authReady, user, loadArchive]);
+  }, [authReady, roleResolved, isOwner, user?.uid, loadArchive]);
 
   // Derived active lists
   const originalCollection = useMemo(
@@ -294,12 +361,14 @@ export default function App() {
       });
     }
 
-    result.push({
-      key: 'create:collection',
-      itemType: 'create-collection',
-      id: 'create-collection',
-      label: 'new',
-    });
+    if (canEdit) {
+      result.push({
+        key: 'create:collection',
+        itemType: 'create-collection',
+        id: 'create-collection',
+        label: 'new',
+      });
+    }
 
     for (const tag of activeTagsSorted) {
       const memberDrawings = activeDrawings.filter((d) => d.tagIds.includes(tag.id));
@@ -318,15 +387,61 @@ export default function App() {
       });
     }
 
-    result.push({
-      key: 'create:tag',
-      itemType: 'create-tag',
-      id: 'create-tag',
-      label: 'new',
-    });
+    if (canEdit) {
+      result.push({
+        key: 'create:tag',
+        itemType: 'create-tag',
+        id: 'create-tag',
+        label: 'new',
+      });
+    }
+
+    // Owner-only sections after tags: Trash, then relevant Import & AI / Cloudflare R2 / Approved Users
+    if (isOwner) {
+      const trashCount =
+        drawings.filter((d) => d.trashed).length +
+        collections.filter((c) => c.trashed).length +
+        tags.filter((t) => t.trashed).length;
+
+      result.push({
+        key: 'top:trash',
+        itemType: 'trash-link',
+        id: 'trash',
+        label: 'trash',
+        count: trashCount,
+      });
+      result.push({
+        key: 'top:tool-ingest',
+        itemType: 'tool-ingest',
+        id: 'tool-ingest',
+        label: 'import & ai',
+      });
+      result.push({
+        key: 'top:tool-cloudflare',
+        itemType: 'tool-cloudflare',
+        id: 'tool-cloudflare',
+        label: 'cloudflare r2',
+      });
+      result.push({
+        key: 'top:tool-users',
+        itemType: 'tool-users',
+        id: 'tool-users',
+        label: 'approved users',
+      });
+    }
 
     return result;
-  }, [activeCollectionsSorted, activeTagsSorted, drawings, coverSeed, isOversizeDrawing]);
+  }, [
+    activeCollectionsSorted,
+    activeTagsSorted,
+    drawings,
+    collections,
+    tags,
+    coverSeed,
+    isOversizeDrawing,
+    canEdit,
+    isOwner,
+  ]);
 
   // Middle View grid items (for active collection, locked original, tag, or trash)
   const categoryItems = useMemo<MiddleRenderItem[]>(() => {
@@ -415,7 +530,7 @@ export default function App() {
     }
   }, [middleItems, middleCurrentIndex]);
 
-  // Return to Top Level, focusing the collection/tag we just exited
+  // Return to Top Level, focusing the collection/tag/trash we just exited
   const goTop = useCallback(
     (focusCat?: CategoryRef) => {
       const cat = focusCat ?? activeCategory;
@@ -425,6 +540,9 @@ export default function App() {
         if (found >= 0) targetIdx = found;
       } else if (cat.kind === 'tag' && cat.id) {
         const found = topGridItems.findIndex((i) => i.itemType === 'tag' && i.id === cat.id);
+        if (found >= 0) targetIdx = found;
+      } else if (cat.kind === 'trash') {
+        const found = topGridItems.findIndex((i) => i.itemType === 'trash-link');
         if (found >= 0) targetIdx = found;
       }
       middleDesiredColXRef.current = null;
@@ -440,6 +558,7 @@ export default function App() {
   // Enter a category into Middle View (records previous non-top place for 'view' toggling)
   const enterCategory = useCallback(
     (cat: CategoryRef, recordHistory = true) => {
+      if (cat.kind === 'trash' && !isOwner) return;
       if (recordHistory && hasVisitedMiddleRef.current && !isSameCategory(activeCategory, cat)) {
         setPrevMiddleCategory(activeCategory);
       }
@@ -450,12 +569,16 @@ export default function App() {
         setCollections((prev) =>
           prev.map((c) => (c.id === cat.id ? { ...c, lastViewedAt: now } : c)),
         );
-        void updateCollectionField(cat.id, { lastViewedAt: now });
+        if (canEdit) {
+          void updateCollectionField(cat.id, { lastViewedAt: now });
+        }
       } else if (cat.kind === 'tag' && cat.id) {
         setTags((prev) =>
           prev.map((t) => (t.id === cat.id ? { ...t, lastViewedAt: now } : t)),
         );
-        void updateTagField(cat.id, { lastViewedAt: now });
+        if (canEdit) {
+          void updateTagField(cat.id, { lastViewedAt: now });
+        }
       }
 
       middleDesiredColXRef.current = null;
@@ -466,7 +589,7 @@ export default function App() {
       setShiftAnchorIndex(null);
       setTaggingOpen(false);
     },
-    [activeCategory],
+    [activeCategory, isOwner, canEdit],
   );
 
   const openOriginalCollection = useCallback(() => {
@@ -476,13 +599,30 @@ export default function App() {
     });
   }, [enterCategory, originalCollection]);
 
-  // Open create collection/tag modal
-  const openCreateModal = useCallback((kind: 'collection' | 'tag') => {
-    setCreateModalKind(kind);
-    setShowMiddleCreateModal(true);
-  }, []);
+  // Open create collection/tag modal (Owner & Approved Editors only)
+  const openCreateModal = useCallback(
+    (kind: 'collection' | 'tag') => {
+      if (!canEdit) return;
+      setCreateModalKind(kind);
+      setShowMiddleCreateModal(true);
+    },
+    [canEdit],
+  );
 
-  // Enter item at index (Top -> Middle, Middle -> Bottom, or '+' -> create modal)
+  // Open rename modal for an unlocked collection or tag
+  const openRenameModal = useCallback(
+    (kind: 'collection' | 'tag', id: string, name: string) => {
+      if (!canEdit) return;
+      if (kind === 'collection') {
+        const col = collections.find((c) => c.id === id);
+        if (!col || col.locked) return;
+      }
+      setRenameTarget({ kind, id, name });
+    },
+    [canEdit, collections],
+  );
+
+  // Enter item at index (Top -> Middle/Tool, Middle -> Bottom, or '+' -> create modal)
   const enterBottomAtIndex = useCallback(
     (idx: number) => {
       const item = middleItems[idx];
@@ -493,6 +633,22 @@ export default function App() {
       }
       if (item.itemType === 'create-tag') {
         openCreateModal('tag');
+        return;
+      }
+      if (item.itemType === 'trash-link') {
+        if (isOwner) enterCategory({ kind: 'trash' });
+        return;
+      }
+      if (item.itemType === 'tool-ingest') {
+        if (isOwner) setIngestOpen(true);
+        return;
+      }
+      if (item.itemType === 'tool-cloudflare') {
+        if (isOwner) setCloudflareOpen(true);
+        return;
+      }
+      if (item.itemType === 'tool-users') {
+        if (isOwner) setApprovedUsersOpen(true);
         return;
       }
       if (item.itemType === 'collection') {
@@ -507,7 +663,7 @@ export default function App() {
       setMiddleSelectedKeys(new Set([item.key]));
       setViewLevel('bottom');
     },
-    [middleItems, enterCategory, openCreateModal],
+    [middleItems, enterCategory, openCreateModal, isOwner],
   );
 
   // Move current index & scroll target into viewport center
@@ -616,6 +772,22 @@ export default function App() {
         openCreateModal('tag');
         return;
       }
+      if (item.itemType === 'trash-link') {
+        if (isOwner) enterCategory({ kind: 'trash' });
+        return;
+      }
+      if (item.itemType === 'tool-ingest') {
+        if (isOwner) setIngestOpen(true);
+        return;
+      }
+      if (item.itemType === 'tool-cloudflare') {
+        if (isOwner) setCloudflareOpen(true);
+        return;
+      }
+      if (item.itemType === 'tool-users') {
+        if (isOwner) setApprovedUsersOpen(true);
+        return;
+      }
 
       const useShift = e.shiftKey || mobileShiftArmed;
       const useCtrl = e.ctrlKey || e.metaKey || mobileCtrlArmed;
@@ -681,11 +853,72 @@ export default function App() {
     const selected = middleItems.filter((it) => middleSelectedKeys.has(it.key));
     if (selected.length > 0) return selected;
     const cur = middleItems[middleCurrentIndex];
-    return cur && cur.itemType !== 'create-collection' && cur.itemType !== 'create-tag' ? [cur] : [];
+    const nonSelectable =
+      !cur ||
+      cur.itemType === 'create-collection' ||
+      cur.itemType === 'create-tag' ||
+      cur.itemType === 'trash-link' ||
+      cur.itemType === 'tool-ingest' ||
+      cur.itemType === 'tool-cloudflare' ||
+      cur.itemType === 'tool-users';
+    return nonSelectable ? [] : [cur];
   }, [viewLevel, middleItems, middleSelectedKeys, middleCurrentIndex]);
 
-  // Download selected drawings
+  // Helper: resolve non-trashed drawings inside selected collection(s) and/or tag(s) for Top View zip download
+  const resolveTopSelectedDrawings = useCallback((): {
+    drawings: Drawing[];
+    zipName: string;
+  } => {
+    const selected = getSelectedMiddleItems().filter(
+      (it) => it.itemType === 'collection' || it.itemType === 'tag',
+    );
+    if (selected.length === 0) return { drawings: [], zipName: 'archive' };
+
+    const activeDrawings = drawings.filter((d) => !d.trashed);
+    const byId = new Map(activeDrawings.map((d) => [d.id, d]));
+    const collected: Drawing[] = [];
+    const seen = new Set<string>();
+
+    const pushDrawing = (d: Drawing | undefined) => {
+      if (!d || seen.has(d.id)) return;
+      seen.add(d.id);
+      collected.push(d);
+    };
+
+    for (const item of selected) {
+      if (item.itemType === 'collection') {
+        if (item.id === SYNTHETIC_ORIGINAL_ID || item.collection?.locked) {
+          const ordered = [...activeDrawings].sort((a, b) =>
+            a.originalPath.localeCompare(b.originalPath, undefined, { numeric: true }),
+          );
+          for (const d of ordered) pushDrawing(d);
+        } else if (item.collection) {
+          for (const id of item.collection.drawingIds) pushDrawing(byId.get(id));
+        }
+      } else if (item.itemType === 'tag') {
+        const matching = activeDrawings
+          .filter((d) => d.tagIds.includes(item.id))
+          .sort((a, b) => b.createdAtMs - a.createdAtMs);
+        for (const d of matching) pushDrawing(d);
+      }
+    }
+
+    const zipName =
+      selected.length === 1
+        ? selected[0].label || selected[0].id
+        : `archive-${selected.length}-sets`;
+    return { drawings: collected, zipName };
+  }, [getSelectedMiddleItems, drawings]);
+
+  // Download selected drawings (or Top View selected collection/tag as .zip)
   const handleDownloadSelected = useCallback(async () => {
+    if (viewLevel === 'top') {
+      const { drawings: zipList, zipName } = resolveTopSelectedDrawings();
+      if (zipList.length === 0) return;
+      await downloadDrawingsAsZip(zipList, meta, zipName);
+      return;
+    }
+
     const selected = getSelectedMiddleItems();
     const toDownload = selected
       .map((it) => it.drawing)
@@ -693,11 +926,12 @@ export default function App() {
     if (toDownload.length === 0) return;
     flashToast(`Downloading ${toDownload.length} image(s)…`);
     await downloadDrawings(toDownload, meta);
-  }, [getSelectedMiddleItems, meta, flashToast]);
+  }, [viewLevel, resolveTopSelectedDrawings, getSelectedMiddleItems, meta, flashToast]);
 
-  // Toggle tag on selected drawings
+  // Toggle tag on selected drawings (Owner & Approved Editors only)
   const applyTagToggle = useCallback(
     async (tagId: string, forceRemove = false, explicitDrawingId?: string) => {
+      if (!canEdit) return;
       const targetDrawings: Drawing[] = explicitDrawingId
         ? drawings.filter((d) => d.id === explicitDrawingId)
         : getSelectedMiddleItems()
@@ -746,11 +980,12 @@ export default function App() {
         },
       });
     },
-    [drawings, getSelectedMiddleItems, pushUndo],
+    [canEdit, drawings, getSelectedMiddleItems, pushUndo],
   );
 
   // Copy (yank: 'y' / Ctrl+C)
   const handleCopy = useCallback(() => {
+    if (!canEdit) return;
     const selected = getSelectedMiddleItems();
     const drawingIds = selected.filter((s) => s.itemType === 'drawing').map((s) => s.id);
     if (drawingIds.length > 0) {
@@ -774,10 +1009,11 @@ export default function App() {
       });
       flashToast(`Yanked ${firstCat.label || firstCat.id}`);
     }
-  }, [getSelectedMiddleItems, activeCategory, flashToast]);
+  }, [canEdit, getSelectedMiddleItems, activeCategory, flashToast]);
 
   // Cut ('d' / Ctrl+X)
   const handleCut = useCallback(async () => {
+    if (!canEdit) return;
     if (viewLevel === 'top') return;
     if (isLockedOriginal) {
       flashToast('original is locked (use y to copy)');
@@ -872,6 +1108,7 @@ export default function App() {
     }
     flashToast(`Cut ${drawingIds.length} image(s)`);
   }, [
+    canEdit,
     viewLevel,
     isLockedOriginal,
     getSelectedMiddleItems,
@@ -886,6 +1123,7 @@ export default function App() {
 
   // Paste ('p' / Ctrl+V) — pastes into active collection/tag (prepending when at index -1) OR into focused collection/tag at Top Level!
   const handlePaste = useCallback(async () => {
+    if (!canEdit) return;
     if (!clipboard || clipboard.itemType !== 'drawing' || clipboard.ids.length === 0) return;
 
     let targetCat: CategoryRef = activeCategory;
@@ -1012,6 +1250,7 @@ export default function App() {
       flashToast(`Added ${clipboard.ids.length} to tag ${tag.name}`);
     }
   }, [
+    canEdit,
     clipboard,
     viewLevel,
     activeCategory,
@@ -1024,16 +1263,20 @@ export default function App() {
     flashToast,
   ]);
 
-  // Context-aware Delete (forceToTrash = true for Ctrl+Delete)
+  // Context-aware Delete (forceToTrash = true for Ctrl+Delete; photo trashing/deletion is owner-only)
   const handleDelete = useCallback(
     async (forceToTrash = false) => {
+      if (!canEdit) return;
       const selected = getSelectedMiddleItems();
       if (selected.length === 0) return;
 
-      // Top Level delete moves selected Collection(s) or Tag(s) to Trash
+      // Top Level delete: Owner moves unlocked Collection(s)/Tag(s) to Trash; Approved Editors permanently delete them
       if (viewLevel === 'top') {
         const now = Date.now();
-        let movedCount = 0;
+        let actedCount = 0;
+        const removedKeys = new Set<string>();
+        const firstIdx = middleItems.findIndex((it) => selected.some((s) => s.key === it.key));
+
         for (const item of selected) {
           if (item.itemType === 'collection') {
             if (item.collection?.locked || item.id === SYNTHETIC_ORIGINAL_ID) {
@@ -1041,59 +1284,103 @@ export default function App() {
               continue;
             }
             const colId = item.id;
-            setCollections((prev) =>
-              prev.map((c) => (c.id === colId ? { ...c, trashed: true, trashedAt: now } : c)),
-            );
-            await updateCollectionField(colId, { trashed: true, trashedAt: now });
-            pushUndo({
-              label: `Trash collection ${item.label || colId}`,
-              undo: async () => {
-                setCollections((prev) =>
-                  prev.map((c) => (c.id === colId ? { ...c, trashed: false, trashedAt: 0 } : c)),
-                );
-                await updateCollectionField(colId, { trashed: false, trashedAt: 0 });
-              },
-              redo: async () => {
-                setCollections((prev) =>
-                  prev.map((c) => (c.id === colId ? { ...c, trashed: true, trashedAt: now } : c)),
-                );
-                await updateCollectionField(colId, { trashed: true, trashedAt: now });
-              },
-            });
-            movedCount++;
+            removedKeys.add(item.key);
+            if (isOwner) {
+              setCollections((prev) =>
+                prev.map((c) => (c.id === colId ? { ...c, trashed: true, trashedAt: now } : c)),
+              );
+              await updateCollectionField(colId, { trashed: true, trashedAt: now });
+              pushUndo({
+                label: `Trash collection ${item.label || colId}`,
+                undo: async () => {
+                  setCollections((prev) =>
+                    prev.map((c) => (c.id === colId ? { ...c, trashed: false, trashedAt: 0 } : c)),
+                  );
+                  await updateCollectionField(colId, { trashed: false, trashedAt: 0 });
+                },
+                redo: async () => {
+                  setCollections((prev) =>
+                    prev.map((c) => (c.id === colId ? { ...c, trashed: true, trashedAt: now } : c)),
+                  );
+                  await updateCollectionField(colId, { trashed: true, trashedAt: now });
+                },
+              });
+            } else {
+              await permanentlyDeleteCollectionDoc(colId);
+              setCollections((prev) => prev.filter((c) => c.id !== colId));
+            }
+            actedCount++;
           } else if (item.itemType === 'tag') {
             const tagId = item.id;
-            setTags((prev) =>
-              prev.map((t) => (t.id === tagId ? { ...t, trashed: true, trashedAt: now } : t)),
-            );
-            await updateTagField(tagId, { trashed: true, trashedAt: now });
-            pushUndo({
-              label: `Trash tag ${item.label || tagId}`,
-              undo: async () => {
-                setTags((prev) =>
-                  prev.map((t) => (t.id === tagId ? { ...t, trashed: false, trashedAt: 0 } : t)),
+            removedKeys.add(item.key);
+            if (isOwner) {
+              setTags((prev) =>
+                prev.map((t) => (t.id === tagId ? { ...t, trashed: true, trashedAt: now } : t)),
+              );
+              await updateTagField(tagId, { trashed: true, trashedAt: now });
+              pushUndo({
+                label: `Trash tag ${item.label || tagId}`,
+                undo: async () => {
+                  setTags((prev) =>
+                    prev.map((t) => (t.id === tagId ? { ...t, trashed: false, trashedAt: 0 } : t)),
+                  );
+                  await updateTagField(tagId, { trashed: false, trashedAt: 0 });
+                },
+                redo: async () => {
+                  setTags((prev) =>
+                    prev.map((t) => (t.id === tagId ? { ...t, trashed: true, trashedAt: now } : t)),
+                  );
+                  await updateTagField(tagId, { trashed: true, trashedAt: now });
+                },
+              });
+            } else {
+              await permanentlyDeleteTagDoc(tagId);
+              setTags((prev) => prev.filter((t) => t.id !== tagId));
+              const affectedDrawings = drawings.filter((d) => !d.trashed && d.tagIds.includes(tagId));
+              if (affectedDrawings.length > 0) {
+                setDrawings((prev) =>
+                  prev.map((d) =>
+                    d.tagIds.includes(tagId)
+                      ? { ...d, tagIds: d.tagIds.filter((t) => t !== tagId) }
+                      : d,
+                  ),
                 );
-                await updateTagField(tagId, { trashed: false, trashedAt: 0 });
-              },
-              redo: async () => {
-                setTags((prev) =>
-                  prev.map((t) => (t.id === tagId ? { ...t, trashed: true, trashedAt: now } : t)),
-                );
-                await updateTagField(tagId, { trashed: true, trashedAt: now });
-              },
-            });
-            movedCount++;
+                for (const d of affectedDrawings) {
+                  await updateDrawingTags(
+                    d.id,
+                    d.tagIds.filter((t) => t !== tagId),
+                  );
+                }
+              }
+            }
+            actedCount++;
           }
         }
-        if (movedCount > 0) flashToast(`Moved ${movedCount} item(s) to trash`);
+        if (actedCount > 0) {
+          if (!isOwner) {
+            setUndoStack([]);
+            setRedoStack([]);
+          }
+          const remaining = middleItems.filter((it) => !removedKeys.has(it.key));
+          if (remaining.length > 0) {
+            const nextIdx = Math.min(Math.max(0, firstIdx), remaining.length - 1);
+            setMiddleCurrentIndex(nextIdx);
+            setMiddleSelectedKeys(new Set([remaining[nextIdx].key]));
+          } else {
+            setMiddleCurrentIndex(-1);
+            setMiddleSelectedKeys(new Set());
+          }
+          flashToast(isOwner ? `Moved ${actedCount} item(s) to trash` : `Deleted ${actedCount} item(s)`);
+        }
         return;
       }
 
       const selectedKeySet = new Set(selected.map((s) => s.key));
       const firstIdx = middleItems.findIndex((it) => selectedKeySet.has(it.key));
 
-      // Inside Trash: PERMANENT DELETION
+      // Inside Trash: PERMANENT DELETION (Owner only)
       if (activeCategory.kind === 'trash') {
+        if (!isOwner) return;
         let deletedBytes = 0;
         let deletedImagesCount = 0;
 
@@ -1146,6 +1433,7 @@ export default function App() {
         const idSet = new Set(drawingIds);
 
         if (forceToTrash) {
+          if (!isOwner) return;
           const now = Date.now();
           setDrawings((prev) =>
             prev.map((d) => (idSet.has(d.id) ? { ...d, trashed: true, trashedAt: now } : d)),
@@ -1250,6 +1538,8 @@ export default function App() {
       }
     },
     [
+      canEdit,
+      isOwner,
       viewLevel,
       isLockedOriginal,
       getSelectedMiddleItems,
@@ -1265,6 +1555,7 @@ export default function App() {
   );
 
   const handleEmptyTrash = useCallback(async () => {
+    if (!isOwner) return;
     const trashedDrawingsList = drawings.filter((d) => d.trashed);
     const trashedColsList = collections.filter((c) => c.trashed && !c.locked);
     const trashedTagsList = tags.filter((t) => t.trashed);
@@ -1311,26 +1602,28 @@ export default function App() {
     setUndoStack([]);
     setRedoStack([]);
     flashToast('Trash emptied permanently');
-  }, [drawings, collections, tags, meta, flashToast]);
+  }, [isOwner, drawings, collections, tags, meta, flashToast]);
 
   // Undo / Redo handlers
   const handleUndo = useCallback(async () => {
+    if (!canEdit) return;
     const last = undoStack[undoStack.length - 1];
     if (!last) return;
     setUndoStack((prev) => prev.slice(0, -1));
     await last.undo();
     setRedoStack((prev) => [...prev, last]);
     flashToast(`Undid: ${last.label}`);
-  }, [undoStack, flashToast]);
+  }, [canEdit, undoStack, flashToast]);
 
   const handleRedo = useCallback(async () => {
+    if (!canEdit) return;
     const last = redoStack[redoStack.length - 1];
     if (!last) return;
     setRedoStack((prev) => prev.slice(0, -1));
     await last.redo();
     setUndoStack((prev) => [...prev, last]);
     flashToast(`Redid: ${last.label}`);
-  }, [redoStack, flashToast]);
+  }, [canEdit, redoStack, flashToast]);
 
   // 'v' / View toggle strictly between two middle-view places ('top' is never one of those places)
   const handleToggleLastMiddleView = useCallback(() => {
@@ -1343,7 +1636,7 @@ export default function App() {
   // Create collection or tag (includes any selected drawings when created from Middle View)
   const handleMiddleCommitCreate = useCallback(
     async (kind: 'collection' | 'tag', name: string) => {
-      if (!user) return;
+      if (!canEdit || !user) return;
       setShowMiddleCreateModal(false);
       const selectedDrawings =
         viewLevel === 'middle'
@@ -1404,13 +1697,70 @@ export default function App() {
         }
       }
     },
-    [user, viewLevel, middleItems, middleSelectedKeys, activeCategory, enterCategory, drawings],
+    [canEdit, user, viewLevel, middleItems, middleSelectedKeys, activeCategory, enterCategory, drawings],
+  );
+
+  // Rename an unlocked collection or tag (Owner & Approved Editors)
+  const handleCommitRename = useCallback(
+    async (kind: 'collection' | 'tag', id: string, rawName: string) => {
+      if (!canEdit) return;
+      const trimmed = rawName.trim().slice(0, kind === 'collection' ? 160 : 120);
+      setRenameTarget(null);
+      if (!trimmed) return;
+
+      if (kind === 'collection') {
+        const col = collections.find((c) => c.id === id);
+        if (!col || col.locked || col.name === trimmed) return;
+        const prevName = col.name;
+        setCollections((prev) =>
+          prev.map((c) => (c.id === id ? { ...c, name: trimmed } : c)),
+        );
+        await updateCollectionField(id, { name: trimmed });
+        pushUndo({
+          label: `Rename collection to ${trimmed}`,
+          undo: async () => {
+            setCollections((prev) =>
+              prev.map((c) => (c.id === id ? { ...c, name: prevName } : c)),
+            );
+            await updateCollectionField(id, { name: prevName });
+          },
+          redo: async () => {
+            setCollections((prev) =>
+              prev.map((c) => (c.id === id ? { ...c, name: trimmed } : c)),
+            );
+            await updateCollectionField(id, { name: trimmed });
+          },
+        });
+      } else {
+        const tag = tags.find((t) => t.id === id);
+        if (!tag || tag.name === trimmed) return;
+        const prevName = tag.name;
+        setTags((prev) => prev.map((t) => (t.id === id ? { ...t, name: trimmed } : t)));
+        await updateTagField(id, { name: trimmed });
+        pushUndo({
+          label: `Rename tag to ${trimmed}`,
+          undo: async () => {
+            setTags((prev) => prev.map((t) => (t.id === id ? { ...t, name: prevName } : t)));
+            await updateTagField(id, { name: prevName });
+          },
+          redo: async () => {
+            setTags((prev) => prev.map((t) => (t.id === id ? { ...t, name: trimmed } : t)));
+            await updateTagField(id, { name: trimmed });
+          },
+        });
+      }
+    },
+    [canEdit, collections, tags, pushUndo],
   );
 
   // Escape hierarchy: Tagging -> Modals -> Bottom -> Multi-Selection -> Middle to Top -> Top clear selection
   const handleEscape = useCallback(() => {
     if (taggingOpen) {
       setTaggingOpen(false);
+      return;
+    }
+    if (renameTarget) {
+      setRenameTarget(null);
       return;
     }
     if (showMiddleCreateModal) {
@@ -1423,6 +1773,10 @@ export default function App() {
     }
     if (cloudflareOpen) {
       setCloudflareOpen(false);
+      return;
+    }
+    if (approvedUsersOpen) {
+      setApprovedUsersOpen(false);
       return;
     }
 
@@ -1450,9 +1804,11 @@ export default function App() {
     }
   }, [
     taggingOpen,
+    renameTarget,
     showMiddleCreateModal,
     ingestOpen,
     cloudflareOpen,
+    approvedUsersOpen,
     viewLevel,
     middleCurrentIndex,
     middleSelectedKeys.size,
@@ -1492,7 +1848,15 @@ export default function App() {
   // Select All (Ctrl+A / Scan)
   const handleSelectAll = useCallback(() => {
     const selectableKeys = middleItems
-      .filter((i) => i.itemType !== 'create-collection' && i.itemType !== 'create-tag')
+      .filter(
+        (i) =>
+          i.itemType !== 'create-collection' &&
+          i.itemType !== 'create-tag' &&
+          i.itemType !== 'trash-link' &&
+          i.itemType !== 'tool-ingest' &&
+          i.itemType !== 'tool-cloudflare' &&
+          i.itemType !== 'tool-users',
+      )
       .map((i) => i.key);
     setMiddleSelectedKeys(new Set(selectableKeys));
   }, [middleItems]);
@@ -1517,7 +1881,7 @@ export default function App() {
 
   // Discrete 'l' shortcut: silently adds current/selected drawing(s) to 'liked' collection
   const handleAddToLiked = useCallback(async () => {
-    if (!user || viewLevel === 'top') return;
+    if (!canEdit || !user || viewLevel === 'top') return;
     const selectedIds = getSelectedMiddleItems()
       .map((it) => it.drawing?.id)
       .filter((id): id is string => Boolean(id));
@@ -1582,11 +1946,18 @@ export default function App() {
         await updateCollectionField(existingLiked.id, { drawingIds: nextIds });
       },
     });
-  }, [user, viewLevel, getSelectedMiddleItems, collections, pushUndo]);
+  }, [canEdit, user, viewLevel, getSelectedMiddleItems, collections, pushUndo]);
 
   // 2-Finger Pinch-Zoom Navigation
   usePinchZoom({
-    enabled: Boolean(user) && !ingestOpen && !cloudflareOpen && !showMiddleCreateModal,
+    enabled:
+      authReady &&
+      roleResolved &&
+      !ingestOpen &&
+      !cloudflareOpen &&
+      !approvedUsersOpen &&
+      !showMiddleCreateModal &&
+      !renameTarget,
     onZoomOut: () => {
       if (viewLevel === 'bottom') {
         setViewLevel('middle');
@@ -1611,9 +1982,9 @@ export default function App() {
     },
   });
 
-  // Global keyboard handler (Top Level uses exact same Middle View u/i/j/k navigation)
+  // Global keyboard handler (Navigation works for everyone; editing shortcuts require Owner or Approved Editor)
   useEffect(() => {
-    if (!user) return;
+    if (!authReady || !roleResolved) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -1624,15 +1995,24 @@ export default function App() {
           target.tagName === 'SELECT' ||
           target.isContentEditable);
 
-      if (isEditingText || ingestOpen || cloudflareOpen) return;
+      if (
+        isEditingText ||
+        ingestOpen ||
+        cloudflareOpen ||
+        approvedUsersOpen ||
+        showMiddleCreateModal ||
+        Boolean(renameTarget)
+      ) {
+        return;
+      }
 
       const key = e.key;
       const lower = key.toLowerCase();
       const ctrl = e.ctrlKey || e.metaKey;
       const shift = e.shiftKey;
 
-      // Undo / Redo
-      if (ctrl && lower === 'z') {
+      // Undo / Redo (editors only)
+      if (canEdit && ctrl && lower === 'z') {
         e.preventDefault();
         if (shift) void handleRedo();
         else void handleUndo();
@@ -1646,25 +2026,25 @@ export default function App() {
         return;
       }
 
-      // Standard Ctrl+C / X / V
-      if (ctrl && lower === 'c') {
+      // Standard Ctrl+C / X / V (editors only)
+      if (canEdit && ctrl && lower === 'c') {
         e.preventDefault();
         handleCopy();
         return;
       }
-      if (ctrl && lower === 'x') {
+      if (canEdit && ctrl && lower === 'x') {
         e.preventDefault();
         void handleCut();
         return;
       }
-      if (ctrl && lower === 'v') {
+      if (canEdit && ctrl && lower === 'v') {
         e.preventDefault();
         void handlePaste();
         return;
       }
 
-      // Delete / Backspace (Ctrl+Delete moves straight to Trash)
-      if (key === 'Delete' || key === 'Backspace') {
+      // Delete / Backspace (editors only; Ctrl+Delete photo trashing is owner-only inside handleDelete)
+      if (canEdit && (key === 'Delete' || key === 'Backspace')) {
         e.preventDefault();
         void handleDelete(ctrl);
         return;
@@ -1684,8 +2064,8 @@ export default function App() {
         return;
       }
 
-      // Overlaid Tagging Mode ('t' / Shift+T in Middle & Bottom views)
-      if (lower === 't' && !ctrl && (viewLevel === 'middle' || viewLevel === 'bottom')) {
+      // Overlaid Tagging Mode ('t' / Shift+T in Middle & Bottom views, editors only)
+      if (canEdit && lower === 't' && !ctrl && (viewLevel === 'middle' || viewLevel === 'bottom')) {
         e.preventDefault();
         if (!taggingOpen) {
           setTaggingOpen(true);
@@ -1702,32 +2082,66 @@ export default function App() {
         return;
       }
 
-      // 'n' create new collection/tag
-      if (lower === 'n' && !ctrl && (viewLevel === 'top' || viewLevel === 'middle')) {
+      // 'n' create new collection/tag (editors only)
+      if (canEdit && lower === 'n' && !ctrl && (viewLevel === 'top' || viewLevel === 'middle')) {
         e.preventDefault();
         openCreateModal('collection');
         return;
       }
 
-      // Vim-style clipboard shortcuts
-      if (lower === 'y' && !ctrl) {
+      // 'r' rename current/selected unlocked collection or tag (editors only)
+      if (canEdit && lower === 'r' && !ctrl && !taggingOpen) {
+        if (viewLevel === 'top') {
+          const cur = middleItems[middleCurrentIndex];
+          if (cur && cur.itemType === 'collection' && cur.collection && !cur.collection.locked) {
+            e.preventDefault();
+            openRenameModal('collection', cur.collection.id, cur.collection.name);
+            return;
+          }
+          if (cur && cur.itemType === 'tag' && cur.tag) {
+            e.preventDefault();
+            openRenameModal('tag', cur.tag.id, cur.tag.name);
+            return;
+          }
+        } else if (viewLevel === 'middle') {
+          if (activeCategory.kind === 'collection' && activeCollectionObj && !activeCollectionObj.locked) {
+            e.preventDefault();
+            openRenameModal('collection', activeCollectionObj.id, activeCollectionObj.name);
+            return;
+          }
+          if (activeCategory.kind === 'tag' && activeTagObj) {
+            e.preventDefault();
+            openRenameModal('tag', activeTagObj.id, activeTagObj.name);
+            return;
+          }
+        }
+      }
+
+      // Vim-style clipboard shortcuts (editors only)
+      if (canEdit && lower === 'y' && !ctrl) {
         e.preventDefault();
         handleCopy();
         return;
       }
-      if (lower === 'd' && !ctrl) {
+      if (canEdit && lower === 'd' && !ctrl) {
         e.preventDefault();
         void handleCut();
         return;
       }
-      if (lower === 'p' && !ctrl) {
+      if (canEdit && lower === 'p' && !ctrl) {
         e.preventDefault();
         void handlePaste();
         return;
       }
 
-      // Discrete 'l' shortcut: add current/selected drawing(s) to 'liked' collection
-      if (lower === 'l' && !ctrl && !taggingOpen && (viewLevel === 'middle' || viewLevel === 'bottom')) {
+      // Discrete 'l' shortcut: add current/selected drawing(s) to 'liked' collection (editors only)
+      if (
+        canEdit &&
+        lower === 'l' &&
+        !ctrl &&
+        !taggingOpen &&
+        (viewLevel === 'middle' || viewLevel === 'bottom')
+      ) {
         e.preventDefault();
         void handleAddToLiked();
         return;
@@ -1796,12 +2210,21 @@ export default function App() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
-    user,
+    authReady,
+    roleResolved,
+    canEdit,
     ingestOpen,
     cloudflareOpen,
+    approvedUsersOpen,
+    showMiddleCreateModal,
+    renameTarget,
     viewLevel,
     taggingOpen,
+    middleItems,
     middleCurrentIndex,
+    activeCategory,
+    activeCollectionObj,
+    activeTagObj,
     mobileShiftArmed,
     mobileCtrlArmed,
     handleUndo,
@@ -1815,6 +2238,7 @@ export default function App() {
     handleEnter,
     handleToggleLastMiddleView,
     openCreateModal,
+    openRenameModal,
     handleAddToLiked,
     navigateMiddleTo,
     navigateBottom,
@@ -1836,52 +2260,11 @@ export default function App() {
     return common;
   }, [getSelectedMiddleItems]);
 
-  // Auth loading / Private sign-in screen
-  if (!authReady) {
+  // Initial auth/role check gate (Top View loads directly as the default landing page for everyone)
+  if (!authReady || !roleResolved) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[var(--bg)] text-[var(--fg)] text-xs font-mono">
         loading…
-      </div>
-    );
-  }
-
-  if (!user) {
-    return (
-      <div className="min-h-screen flex flex-col bg-[var(--bg)] text-[var(--fg)]">
-        <header className="h-11 flex items-center justify-end">
-          <button
-            type="button"
-            onClick={() => setIsDark((d) => !d)}
-            aria-label="Toggle light and dark theme"
-            className="w-11 h-11 flex items-center justify-center hover:opacity-60 cursor-pointer"
-          >
-            <Eclipse size={18} />
-          </button>
-        </header>
-        <main className="flex-1 flex items-center justify-center p-6">
-          <div className="max-w-sm w-full space-y-5">
-            <h1 className="text-3xl font-bold tracking-tight">Drawing Archive</h1>
-            <p className="text-xs text-[var(--muted)] leading-relaxed">
-              Sign in with Google to open your private archive, import drawings, manage sequences
-              and tags, and sync with Firestore and Cloudflare R2.
-            </p>
-            <button
-              type="button"
-              onClick={async () => {
-                setAuthError('');
-                try {
-                  await signInWithPopup(auth, googleProvider);
-                } catch (err) {
-                  setAuthError(err instanceof Error ? err.message : String(err));
-                }
-              }}
-              className="px-4 py-2.5 text-sm font-medium border border-[var(--fg)] hover:bg-[var(--fg)] hover:text-[var(--bg)] cursor-pointer"
-            >
-              Sign in with Google
-            </button>
-            {authError && <p className="text-xs font-mono text-[var(--muted)]">{authError}</p>}
-          </div>
-        </main>
       </div>
     );
   }
@@ -1898,20 +2281,27 @@ export default function App() {
 
   const selectedDownloadCount =
     viewLevel === 'top'
-      ? 0
+      ? resolveTopSelectedDrawings().drawings.length
       : getSelectedMiddleItems().filter((it) => it.itemType === 'drawing').length;
 
   const canCopy =
-    viewLevel === 'top'
+    canEdit &&
+    (viewLevel === 'top'
       ? getSelectedMiddleItems().some((it) => it.itemType === 'collection' || it.itemType === 'tag')
-      : selectedDownloadCount > 0;
+      : selectedDownloadCount > 0);
   const canCut =
-    viewLevel === 'middle' && canCopy && !isLockedOriginal && activeCategory.kind !== 'trash';
+    canEdit &&
+    viewLevel === 'middle' &&
+    canCopy &&
+    !isLockedOriginal &&
+    activeCategory.kind !== 'trash';
   const canPaste =
+    canEdit &&
     Boolean(clipboard && clipboard.ids.length > 0) &&
     !(viewLevel === 'middle' && (isLockedOriginal || activeCategory.kind === 'trash'));
   const canDelete =
-    viewLevel === 'top'
+    canEdit &&
+    (viewLevel === 'top'
       ? getSelectedMiddleItems().some(
           (it) =>
             (it.itemType === 'collection' &&
@@ -1919,7 +2309,9 @@ export default function App() {
               it.id !== SYNTHETIC_ORIGINAL_ID) ||
             it.itemType === 'tag',
         )
-      : getSelectedMiddleItems().length > 0 && !isLockedOriginal;
+      : getSelectedMiddleItems().length > 0 &&
+        !isLockedOriginal &&
+        (isOwner || activeCategory.kind !== 'trash'));
 
   const hasPrevMiddleView = Boolean(prevMiddleCategory);
 
@@ -1931,16 +2323,22 @@ export default function App() {
       tags={tags}
       selectedCount={selectedDownloadCount}
       isDark={isDark}
+      isSignedIn={Boolean(user)}
+      isOwner={isOwner}
+      canEdit={canEdit}
       shiftLeftForMobileViewKey={mobileKeyboardOpen && viewLevel === 'middle' && hasPrevMiddleView}
       onGoTop={() => goTop()}
       onSelectOriginal={openOriginalCollection}
       onSelectCategory={(cat) => enterCategory(cat)}
       onCreateCategory={(kind) => openCreateModal(kind)}
+      onRenameCategory={(kind, id, currentName) => openRenameModal(kind, id, currentName)}
       onDownloadSelected={() => void handleDownloadSelected()}
       onToggleTheme={() => setIsDark((d) => !d)}
       onOpenIngest={() => setIngestOpen(true)}
       onOpenCloudflare={() => setCloudflareOpen(true)}
-      onSignOut={() => void signOut(auth)}
+      onOpenApprovedUsers={() => setApprovedUsersOpen(true)}
+      onSignIn={() => void handleSignIn()}
+      onSignOut={() => void handleSignOut()}
     />
   );
 
@@ -1969,18 +2367,22 @@ export default function App() {
           permanentlyDeleted={permanentlyDeleted}
           showCreateModal={showMiddleCreateModal}
           initialCreateKind={createModalKind}
+          renameTarget={renameTarget}
           onScrollCurrentIndex={handleMiddleScrollCurrent}
           onClickItem={handleMiddleClickItem}
           onDoubleClickItem={(idx) => enterBottomAtIndex(idx)}
           onLongHoldItem={(idx) => enterBottomAtIndex(idx)}
           onClearSelection={handleClearSelection}
-          onEmptyTrash={() => void handleEmptyTrash()}
+          onEmptyTrash={isOwner ? () => void handleEmptyTrash() : undefined}
           onPrunePermanentlyDeleted={(id) => {
+            if (!isOwner) return;
             setPermanentlyDeleted((prev) => prev.filter((r) => r.id !== id));
             void removePermanentlyDeletedRecord(id);
           }}
           onCommitMiddleCreate={(kind, name) => void handleMiddleCommitCreate(kind, name)}
           onCancelMiddleCreate={() => setShowMiddleCreateModal(false)}
+          onCommitRename={(kind, id, newName) => void handleCommitRename(kind, id, newName)}
+          onCancelRename={() => setRenameTarget(null)}
           registerScrollToIndex={(fn) => {
             middleScrollToIndexRef.current = fn;
           }}
@@ -1998,6 +2400,7 @@ export default function App() {
           total={drawingOnlyItems.length}
           tags={tags}
           meta={meta}
+          canEdit={canEdit}
           isOversize={Boolean(currentBottomDrawing && isOversizeDrawing(currentBottomDrawing))}
           header={topBarNode}
           onNavigate={navigateBottom}
@@ -2005,9 +2408,9 @@ export default function App() {
         />
       )}
 
-      {/* 3-Tag Overlay ('t' in Middle & Bottom Views) */}
+      {/* 3-Tag Overlay ('t' in Middle & Bottom Views, editors only) */}
       <TaggingOverlay
-        open={taggingOpen && (viewLevel === 'middle' || viewLevel === 'bottom')}
+        open={canEdit && taggingOpen && (viewLevel === 'middle' || viewLevel === 'bottom')}
         tags={activeTagsSorted}
         activeIndex={activeTagIndex}
         appliedTagIds={appliedTagIdsForOverlay}
@@ -2019,12 +2422,19 @@ export default function App() {
       {/* Flush Mobile HUD (bottom-left Keyboard toggle activates View, Tag, Undo, Redo, Select All, ctrl/shift, clipboard) */}
       <MobileHud
         viewLevel={viewLevel}
+        canEdit={canEdit}
         keyboardOpen={mobileKeyboardOpen}
         hasPrevMiddleView={hasPrevMiddleView}
-        canUndo={undoStack.length > 0}
-        canRedo={redoStack.length > 0}
+        canUndo={canEdit && undoStack.length > 0}
+        canRedo={canEdit && redoStack.length > 0}
         canSelectAll={middleItems.some(
-          (i) => i.itemType !== 'create-collection' && i.itemType !== 'create-tag',
+          (i) =>
+            i.itemType !== 'create-collection' &&
+            i.itemType !== 'create-tag' &&
+            i.itemType !== 'trash-link' &&
+            i.itemType !== 'tool-ingest' &&
+            i.itemType !== 'tool-cloudflare' &&
+            i.itemType !== 'tool-users',
         )}
         canCopy={canCopy}
         canCut={canCut}
@@ -2035,7 +2445,7 @@ export default function App() {
         taggingOpen={taggingOpen}
         onToggleKeyboard={() => setMobileKeyboardOpen((o) => !o)}
         onToggleLastView={handleToggleLastMiddleView}
-        onToggleTagMode={() => setTaggingOpen((o) => !o)}
+        onToggleTagMode={() => canEdit && setTaggingOpen((o) => !o)}
         onUndo={() => void handleUndo()}
         onRedo={() => void handleRedo()}
         onSelectAll={handleSelectAll}
@@ -2047,72 +2457,80 @@ export default function App() {
         onToggleShift={() => setMobileShiftArmed((v) => !v)}
       />
 
-      {/* Import, Duplicate Scan & Gemini AI Drawer */}
-      <IngestDrawer
-        open={ingestOpen}
-        uid={user.uid}
-        drawings={drawings}
-        collections={collections}
-        tags={tags}
-        meta={
-          meta ?? {
-            ownerId: user.uid,
-            totalImages: drawings.length,
-            totalBytes: drawings.reduce((s, d) => s + d.sizeBytes, 0),
-            r2PublicBaseUrl: '',
-            useCfTransform: true,
-            workerUploadUrl: '',
-          }
-        }
-        onClose={() => setIngestOpen(false)}
-        onDataUpdated={() => loadArchive(user.uid)}
-        onAcceptSequence={async (name, drawingIds) => {
-          const now = Date.now();
-          const col: ArchiveCollection = {
-            id: makeId('col'),
-            ownerId: user.uid,
-            name,
-            drawingIds,
-            locked: false,
-            isAiSuggested: true,
-            trashed: false,
-            trashedAt: 0,
-            lastViewedAt: now,
-            createdAtMs: now,
-            updatedAtMs: now,
-          };
-          setCollections((prev) => [col, ...prev]);
-          await createCollectionDoc(col);
-          flashToast(`Created sequence "${name}"`);
-        }}
-      />
+      {/* Owner-only Drawers: Import & AI, Cloudflare R2, Approved Users */}
+      {isOwner && user && (
+        <>
+          <IngestDrawer
+            open={ingestOpen}
+            uid={user.uid}
+            drawings={drawings}
+            collections={collections}
+            tags={tags}
+            meta={
+              meta ?? {
+                ownerId: user.uid,
+                totalImages: drawings.length,
+                totalBytes: drawings.reduce((s, d) => s + d.sizeBytes, 0),
+                r2PublicBaseUrl: '',
+                useCfTransform: true,
+                workerUploadUrl: '',
+              }
+            }
+            onClose={() => setIngestOpen(false)}
+            onDataUpdated={() => loadArchive(true, user.uid)}
+            onAcceptSequence={async (name, drawingIds) => {
+              const now = Date.now();
+              const col: ArchiveCollection = {
+                id: makeId('col'),
+                ownerId: user.uid,
+                name,
+                drawingIds,
+                locked: false,
+                isAiSuggested: true,
+                trashed: false,
+                trashedAt: 0,
+                lastViewedAt: now,
+                createdAtMs: now,
+                updatedAtMs: now,
+              };
+              setCollections((prev) => [col, ...prev]);
+              await createCollectionDoc(col);
+              flashToast(`Created sequence "${name}"`);
+            }}
+          />
 
-      {/* Cloudflare R2 $0 Free Tier + Worker + Bulk CLI + GitHub Pages Guide */}
-      <CloudflareGuideDrawer
-        open={cloudflareOpen}
-        ownerEmail={user.email || ''}
-        meta={
-          meta ?? {
-            ownerId: user.uid,
-            totalImages: drawings.length,
-            totalBytes: drawings.reduce((s, d) => s + d.sizeBytes, 0),
-            r2PublicBaseUrl: '',
-            useCfTransform: true,
-            workerUploadUrl: '',
-          }
-        }
-        onClose={() => setCloudflareOpen(false)}
-        onSaveSettings={async (fields) => {
-          setMeta((prev) => ({
-            ownerId: user.uid,
-            totalImages: prev?.totalImages ?? drawings.length,
-            totalBytes: prev?.totalBytes ?? drawings.reduce((s, d) => s + d.sizeBytes, 0),
-            ...fields,
-          }));
-          await updateArchiveMetaDoc(fields);
-        }}
-      />
+          <CloudflareGuideDrawer
+            open={cloudflareOpen}
+            ownerEmail={user.email || ''}
+            meta={
+              meta ?? {
+                ownerId: user.uid,
+                totalImages: drawings.length,
+                totalBytes: drawings.reduce((s, d) => s + d.sizeBytes, 0),
+                r2PublicBaseUrl: '',
+                useCfTransform: true,
+                workerUploadUrl: '',
+              }
+            }
+            onClose={() => setCloudflareOpen(false)}
+            onSaveSettings={async (fields) => {
+              setMeta((prev) => ({
+                ownerId: user.uid,
+                totalImages: prev?.totalImages ?? drawings.length,
+                totalBytes: prev?.totalBytes ?? drawings.reduce((s, d) => s + d.sizeBytes, 0),
+                ...fields,
+              }));
+              await updateArchiveMetaDoc(fields);
+            }}
+          />
 
+          <ApprovedUsersDrawer
+            open={approvedUsersOpen}
+            ownerUid={user.uid}
+            onClose={() => setApprovedUsersOpen(false)}
+          />
+        </>
+      )}
     </div>
   );
 }

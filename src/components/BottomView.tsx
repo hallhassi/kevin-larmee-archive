@@ -16,6 +16,7 @@ interface BottomViewProps {
   tags: ArchiveTag[];
   meta: ArchiveMeta | null;
   isOversize?: boolean;
+  canEdit?: boolean;
   header?: React.ReactNode;
   onNavigate: (delta: -1 | 1) => void;
   onRemoveTag: (drawingId: string, tagId: string) => void;
@@ -28,6 +29,7 @@ export function BottomView({
   tags,
   meta,
   isOversize = false,
+  canEdit = false,
   header,
   onNavigate,
   onRemoveTag,
@@ -198,22 +200,27 @@ export function BottomView({
           )}
         </div>
 
-        {/* Applied tags: clickable to delete */}
+        {/* Applied tags: clickable to delete when user can edit */}
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1">
           <span className="text-[11px]">tags:</span>
           {appliedTags.length === 0 ? (
-            <span className="text-[11px]">none (press t to tag)</span>
-          ) : (
+            <span className="text-[11px]">{canEdit ? 'none (press t to tag)' : 'none'}</span>
+          ) : canEdit ? (
             appliedTags.map((tag) => (
               <button
                 key={tag.id}
                 type="button"
                 onClick={() => onRemoveTag(drawing.id, tag.id)}
-                title={`Remove tag "${tag.name}"`}
                 className="text-[var(--fg)] hover:line-through cursor-pointer"
               >
                 {tag.name} ×
               </button>
+            ))
+          ) : (
+            appliedTags.map((tag) => (
+              <span key={tag.id} className="text-[var(--fg)]">
+                {tag.name}
+              </span>
             ))
           )}
         </div>

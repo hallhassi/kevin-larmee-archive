@@ -14,6 +14,7 @@ import type { ViewLevel } from '../types/archive';
 
 interface MobileHudProps {
   viewLevel: ViewLevel;
+  canEdit: boolean;
   keyboardOpen: boolean;
   hasPrevMiddleView: boolean;
   canUndo: boolean;
@@ -55,6 +56,7 @@ const SQ_BTN =
  */
 export function MobileHud({
   viewLevel,
+  canEdit,
   keyboardOpen,
   hasPrevMiddleView,
   canUndo,
@@ -85,7 +87,7 @@ export function MobileHud({
   }
 
   const showViewKey = keyboardOpen && viewLevel === 'middle' && hasPrevMiddleView;
-  const showTagKey = keyboardOpen && viewLevel === 'middle';
+  const showTagKey = keyboardOpen && canEdit && viewLevel === 'middle';
   const showUndoKey = keyboardOpen && canUndo;
   const showRedoKey = keyboardOpen && canRedo;
   const hasTopRightStack = showTagKey || showUndoKey || showRedoKey;

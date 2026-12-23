@@ -93,3 +93,11 @@ export interface ProposedSequence {
   rationale: string;
   drawingIds: string[];
 }
+
+export interface ApprovedUser {
+  email: string;
+  addedBy: string;
+  createdAtMs: number;
+}
+
+export type UserRole = 'public' | 'approved' | 'owner';

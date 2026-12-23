@@ -2,7 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Download,
   Eclipse,
+  House,
+  LogIn,
+  LogOut,
   Menu,
+  Pencil,
   Plus,
   X,
 } from 'lucide-react';
@@ -15,15 +19,21 @@ interface TopBarProps {
   tags: ArchiveTag[];
   selectedCount: number;
   isDark: boolean;
+  isSignedIn: boolean;
+  isOwner: boolean;
+  canEdit: boolean;
   shiftLeftForMobileViewKey?: boolean;
   onGoTop: () => void;
   onSelectOriginal: () => void;
   onSelectCategory: (cat: CategoryRef) => void;
   onCreateCategory: (kind: 'collection' | 'tag') => void;
+  onRenameCategory: (kind: 'collection' | 'tag', id: string, currentName: string) => void;
   onDownloadSelected: () => void;
   onToggleTheme: () => void;
   onOpenIngest: () => void;
   onOpenCloudflare: () => void;
+  onOpenApprovedUsers: () => void;
+  onSignIn: () => void;
   onSignOut: () => void;
 }
 
@@ -39,19 +49,25 @@ export function TopBar({
   collections,
   tags,
   selectedCount,
-  isDark,
+  isDark: _isDark,
+  isSignedIn,
+  isOwner,
+  canEdit,
   shiftLeftForMobileViewKey = false,
   onGoTop,
   onSelectOriginal,
   onSelectCategory,
   onCreateCategory,
+  onRenameCategory,
   onDownloadSelected,
   onToggleTheme,
   onOpenIngest,
   onOpenCloudflare,
+  onOpenApprovedUsers,
+  onSignIn,
   onSignOut,
 }: TopBarProps) {
-  const [openMenu, setOpenMenu] = useState<'view' | 'collections' | 'tags' | 'menu' | null>(null);
+  const [openMenu, setOpenMenu] = useState<'collections' | 'tags' | 'menu' | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -94,7 +110,7 @@ export function TopBar({
   const isTag = !isTop && activeCategory.kind === 'tag';
 
   // Bottom View: non-fixed top controls
-  // - Desktop (md+): top-left hamburger Menu, top-right Eclipse (left of Download) + Download
+  // - Desktop (md+): top-left hamburger Menu, top-right Eclipse + Download
   // - Mobile (<md): ONLY top-right Download
   if (isBottom) {
     return (
@@ -136,18 +152,20 @@ export function TopBar({
                 >
                   original
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOpenMenu(null);
-                    onSelectCategory({ kind: 'trash' });
-                  }}
-                  className={`py-1 text-left hover:underline cursor-pointer ${
-                    isTrash ? 'underline font-semibold' : ''
-                  }`}
-                >
-                  trash
-                </button>
+                {isOwner && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      onSelectCategory({ kind: 'trash' });
+                    }}
+                    className={`py-1 text-left hover:underline cursor-pointer ${
+                      isTrash ? 'underline font-semibold' : ''
+                    }`}
+                  >
+                    trash
+                  </button>
+                )}
               </div>
 
               <div className="px-3 py-2 border-b border-[var(--border)]">
@@ -171,17 +189,19 @@ export function TopBar({
                       {col.locked ? ' (locked)' : ''}
                     </button>
                   ))}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOpenMenu(null);
-                      onCreateCategory('collection');
-                    }}
-                    className="py-1 text-left text-[var(--muted)] hover:text-[var(--fg)] flex items-center gap-1 cursor-pointer"
-                  >
-                    <Plus size={12} />
-                    <span>new</span>
-                  </button>
+                  {canEdit && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        onCreateCategory('collection');
+                      }}
+                      className="py-1 text-left text-[var(--muted)] hover:text-[var(--fg)] flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus size={12} />
+                      <span>new</span>
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -205,50 +225,67 @@ export function TopBar({
                       {tag.name}
                     </button>
                   ))}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOpenMenu(null);
-                      onCreateCategory('tag');
-                    }}
-                    className="py-1 text-left text-[var(--muted)] hover:text-[var(--fg)] flex items-center gap-1 cursor-pointer"
-                  >
-                    <Plus size={12} />
-                    <span>new</span>
-                  </button>
+                  {canEdit && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        onCreateCategory('tag');
+                      }}
+                      className="py-1 text-left text-[var(--muted)] hover:text-[var(--fg)] flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus size={12} />
+                      <span>new</span>
+                    </button>
+                  )}
                 </div>
               </div>
 
               <div className="px-3 pt-2 flex flex-col gap-0.5 text-[var(--muted)]">
+                {isOwner && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        onOpenIngest();
+                      }}
+                      className="py-1 text-left hover:text-[var(--fg)] cursor-pointer"
+                    >
+                      import &amp; ai
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        onOpenCloudflare();
+                      }}
+                      className="py-1 text-left hover:text-[var(--fg)] cursor-pointer"
+                    >
+                      cloudflare r2
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        onOpenApprovedUsers();
+                      }}
+                      className="py-1 text-left hover:text-[var(--fg)] cursor-pointer"
+                    >
+                      approved users
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
                   onClick={() => {
                     setOpenMenu(null);
-                    onOpenIngest();
+                    if (isSignedIn) onSignOut();
+                    else onSignIn();
                   }}
                   className="py-1 text-left hover:text-[var(--fg)] cursor-pointer"
                 >
-                  import &amp; ai
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOpenMenu(null);
-                    onOpenCloudflare();
-                  }}
-                  className="py-1 text-left hover:text-[var(--fg)] cursor-pointer"
-                >
-                  cloudflare r2
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOpenMenu(null);
-                    onSignOut();
-                  }}
-                  className="py-1 text-left hover:text-[var(--fg)] cursor-pointer"
-                >
-                  sign out
+                  {isSignedIn ? 'sign out' : 'sign in'}
                 </button>
               </div>
             </div>
@@ -278,70 +315,22 @@ export function TopBar({
     );
   }
 
-  // Top Level Top Bar: NO location names — just archive menu icon top-left and Eclipse + Download top-right
+  // Top Level Top Bar: NO hamburger and NO location names — Sign In/Out top-left, Eclipse + Download top-right
   if (isTop) {
     return (
       <header
         ref={barRef}
         className="relative z-30 shrink-0 w-full flex items-center justify-between gap-2 bg-transparent select-none"
       >
-        <div className="flex items-center gap-0 relative group">
+        <div className="flex items-center gap-0">
           <button
             type="button"
-            onClick={() => setOpenMenu((m) => (m === 'menu' ? null : 'menu'))}
-            aria-label="Archive menu"
-            aria-expanded={openMenu === 'menu'}
+            onClick={isSignedIn ? onSignOut : onSignIn}
+            aria-label={isSignedIn ? 'Sign out' : 'Sign in with Google'}
             className={ICON_BTN}
           >
-            {openMenu === 'menu' ? <X size={18} /> : <Menu size={18} />}
+            {isSignedIn ? <LogOut size={18} /> : <LogIn size={18} />}
           </button>
-          <div
-            className={`${
-              openMenu === 'menu' ? 'flex' : 'hidden group-hover:flex'
-            } flex-col absolute left-0 top-full min-w-[156px] bg-[var(--bg)] border border-[var(--border)] py-1 z-40`}
-          >
-            <button
-              type="button"
-              onClick={() => {
-                setOpenMenu(null);
-                onSelectCategory({ kind: 'trash' });
-              }}
-              className="px-3 py-1.5 text-left text-xs hover:bg-[var(--surface)] cursor-pointer whitespace-nowrap"
-            >
-              trash
-            </button>
-            <div className="my-1 border-t border-[var(--border)]" />
-            <button
-              type="button"
-              onClick={() => {
-                setOpenMenu(null);
-                onOpenIngest();
-              }}
-              className="px-3 py-1.5 text-left text-xs text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface)] cursor-pointer whitespace-nowrap"
-            >
-              import &amp; ai
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setOpenMenu(null);
-                onOpenCloudflare();
-              }}
-              className="px-3 py-1.5 text-left text-xs text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface)] cursor-pointer whitespace-nowrap"
-            >
-              cloudflare r2
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setOpenMenu(null);
-                onSignOut();
-              }}
-              className="px-3 py-1.5 text-left text-xs text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface)] cursor-pointer whitespace-nowrap"
-            >
-              sign out
-            </button>
-          </div>
         </div>
 
         <div className="flex items-center gap-0 shrink-0">
@@ -357,7 +346,7 @@ export function TopBar({
             type="button"
             onClick={onDownloadSelected}
             disabled={selectedCount === 0}
-            aria-label="Download selected images"
+            aria-label="Download selected collection or tag as zip"
             className={ICON_BTN}
           >
             <Download size={18} />
@@ -367,7 +356,7 @@ export function TopBar({
     );
   }
 
-  // Middle View Top Bar: transparent, non-fixed, hover dropdown menus, Eclipse left of Download (no Undo/Redo/Tags/View on desktop)
+  // Middle View Top Bar: Lucide House icon (no dropdown) + Collections & Tags hover dropdowns on left, Eclipse + Download on right
   return (
     <header
       ref={barRef}
@@ -379,87 +368,16 @@ export function TopBar({
           shiftLeftForMobileViewKey ? 'pl-11 md:pl-0' : ''
         }`}
       >
-        <div className="relative group">
-          <button
-            type="button"
-            onClick={onGoTop}
-            aria-expanded={openMenu === 'view'}
-            className={`${LABEL_BTN} ${isTrash ? 'underline underline-offset-4 font-semibold' : ''}`}
-          >
-            {isTrash ? 'trash' : 'top'}
-          </button>
-          <div
-            className={`${
-              openMenu === 'view' ? 'flex' : 'hidden group-hover:flex'
-            } flex-col absolute left-0 top-full min-w-[156px] bg-[var(--bg)] border border-[var(--border)] py-1 z-40`}
-          >
-            <button
-              type="button"
-              onClick={() => {
-                setOpenMenu(null);
-                onGoTop();
-              }}
-              className="px-3 py-1.5 text-left text-xs hover:bg-[var(--surface)] cursor-pointer whitespace-nowrap"
-            >
-              top
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setOpenMenu(null);
-                onSelectOriginal();
-              }}
-              className="px-3 py-1.5 text-left text-xs hover:bg-[var(--surface)] cursor-pointer whitespace-nowrap"
-            >
-              original
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setOpenMenu(null);
-                onSelectCategory({ kind: 'trash' });
-              }}
-              className={`px-3 py-1.5 text-left text-xs hover:bg-[var(--surface)] cursor-pointer whitespace-nowrap ${
-                isTrash ? 'underline font-semibold' : ''
-              }`}
-            >
-              trash
-            </button>
-            <div className="my-1 border-t border-[var(--border)]" />
-            <button
-              type="button"
-              onClick={() => {
-                setOpenMenu(null);
-                onOpenIngest();
-              }}
-              className="px-3 py-1.5 text-left text-xs text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface)] cursor-pointer whitespace-nowrap"
-            >
-              import &amp; ai
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setOpenMenu(null);
-                onOpenCloudflare();
-              }}
-              className="px-3 py-1.5 text-left text-xs text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface)] cursor-pointer whitespace-nowrap"
-            >
-              cloudflare r2
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setOpenMenu(null);
-                onSignOut();
-              }}
-              className="px-3 py-1.5 text-left text-xs text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface)] cursor-pointer whitespace-nowrap"
-            >
-              sign out
-            </button>
-          </div>
-        </div>
+        <button
+          type="button"
+          onClick={onGoTop}
+          aria-label="Go to top view"
+          className={ICON_BTN}
+        >
+          <House size={18} />
+        </button>
 
-        {/* Collections hover dropdown with gray '+ new' */}
+        {/* Collections hover dropdown */}
         <div className="relative group">
           <button
             type="button"
@@ -472,42 +390,62 @@ export function TopBar({
           <div
             className={`${
               openMenu === 'collections' ? 'flex' : 'hidden group-hover:flex'
-            } flex-col absolute left-0 top-full min-w-[180px] max-h-[65vh] overflow-y-auto bg-[var(--bg)] border border-[var(--border)] py-1 z-40`}
+            } flex-col absolute left-0 top-full min-w-[188px] max-h-[65vh] overflow-y-auto bg-[var(--bg)] border border-[var(--border)] py-1 z-40`}
           >
             {activeCollections.map((col) => {
               const isCurrent = isCollection && activeCategory.id === col.id;
               return (
-                <button
+                <div
                   key={col.id}
-                  type="button"
-                  onClick={() => {
-                    setOpenMenu(null);
-                    onSelectCategory({ kind: 'collection', id: col.id });
-                  }}
-                  className={`px-3 py-1.5 text-left text-xs hover:bg-[var(--surface)] cursor-pointer truncate ${
-                    isCurrent ? 'underline font-semibold' : ''
-                  }`}
+                  className="flex items-center justify-between gap-1 hover:bg-[var(--surface)] group/item"
                 >
-                  {col.name}
-                  {col.locked ? ' (locked)' : ''}
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      onSelectCategory({ kind: 'collection', id: col.id });
+                    }}
+                    className={`flex-1 min-w-0 px-3 py-1.5 text-left text-xs cursor-pointer truncate ${
+                      isCurrent ? 'underline font-semibold' : ''
+                    }`}
+                  >
+                    {col.name}
+                    {col.locked ? ' (locked)' : ''}
+                  </button>
+                  {canEdit && !col.locked && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setOpenMenu(null);
+                        onRenameCategory('collection', col.id, col.name);
+                      }}
+                      aria-label={`Rename ${col.name}`}
+                      className="px-2 py-1.5 text-[var(--muted)] hover:text-[var(--fg)] opacity-60 group-hover/item:opacity-100 cursor-pointer shrink-0"
+                    >
+                      <Pencil size={12} />
+                    </button>
+                  )}
+                </div>
               );
             })}
-            <button
-              type="button"
-              onClick={() => {
-                setOpenMenu(null);
-                onCreateCategory('collection');
-              }}
-              className="px-3 py-1.5 text-left text-xs text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface)] flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-            >
-              <Plus size={12} />
-              <span>new</span>
-            </button>
+            {canEdit && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenMenu(null);
+                  onCreateCategory('collection');
+                }}
+                className="px-3 py-1.5 text-left text-xs text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface)] flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <Plus size={12} />
+                <span>new</span>
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Tags hover dropdown with gray '+ new' */}
+        {/* Tags hover dropdown */}
         <div className="relative group">
           <button
             type="button"
@@ -520,37 +458,57 @@ export function TopBar({
           <div
             className={`${
               openMenu === 'tags' ? 'flex' : 'hidden group-hover:flex'
-            } flex-col absolute left-0 top-full min-w-[180px] max-h-[65vh] overflow-y-auto bg-[var(--bg)] border border-[var(--border)] py-1 z-40`}
+            } flex-col absolute left-0 top-full min-w-[188px] max-h-[65vh] overflow-y-auto bg-[var(--bg)] border border-[var(--border)] py-1 z-40`}
           >
             {activeTags.map((tag) => {
               const isCurrent = isTag && activeCategory.id === tag.id;
               return (
-                <button
+                <div
                   key={tag.id}
-                  type="button"
-                  onClick={() => {
-                    setOpenMenu(null);
-                    onSelectCategory({ kind: 'tag', id: tag.id });
-                  }}
-                  className={`px-3 py-1.5 text-left text-xs hover:bg-[var(--surface)] cursor-pointer truncate ${
-                    isCurrent ? 'underline font-semibold' : ''
-                  }`}
+                  className="flex items-center justify-between gap-1 hover:bg-[var(--surface)] group/item"
                 >
-                  {tag.name}
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      onSelectCategory({ kind: 'tag', id: tag.id });
+                    }}
+                    className={`flex-1 min-w-0 px-3 py-1.5 text-left text-xs cursor-pointer truncate ${
+                      isCurrent ? 'underline font-semibold' : ''
+                    }`}
+                  >
+                    {tag.name}
+                  </button>
+                  {canEdit && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setOpenMenu(null);
+                        onRenameCategory('tag', tag.id, tag.name);
+                      }}
+                      aria-label={`Rename ${tag.name}`}
+                      className="px-2 py-1.5 text-[var(--muted)] hover:text-[var(--fg)] opacity-60 group-hover/item:opacity-100 cursor-pointer shrink-0"
+                    >
+                      <Pencil size={12} />
+                    </button>
+                  )}
+                </div>
               );
             })}
-            <button
-              type="button"
-              onClick={() => {
-                setOpenMenu(null);
-                onCreateCategory('tag');
-              }}
-              className="px-3 py-1.5 text-left text-xs text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface)] flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-            >
-              <Plus size={12} />
-              <span>new</span>
-            </button>
+            {canEdit && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenMenu(null);
+                  onCreateCategory('tag');
+                }}
+                className="px-3 py-1.5 text-left text-xs text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--surface)] flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <Plus size={12} />
+                <span>new</span>
+              </button>
+            )}
           </div>
         </div>
       </div>

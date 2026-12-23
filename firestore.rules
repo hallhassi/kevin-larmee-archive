@@ -15,8 +15,31 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isOwner() {
+      return isVerifiedUser()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'blaise.larmee@gmail.com';
+    }
+
+    function isApprovedEditor() {
+      return isVerifiedUser()
+        && request.auth.token.email is string
+        && exists(/databases/$(database)/documents/approvedUsers/$(request.auth.token.email.lower()));
+    }
+
+    function canEditCollectionsAndTags() {
+      return isOwner() || isApprovedEditor();
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmailKey(emailKey) {
+      return emailKey is string
+        && emailKey.size() >= 3
+        && emailKey.size() <= 254
+        && emailKey.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$');
     }
 
     function incoming() {
@@ -39,7 +62,6 @@ service cloud.firestore {
           'trashed', 'trashedAt', 'aiAnalyzed', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.ownerId)
-        && data.ownerId == request.auth.uid
         && data.r2Key is string && data.r2Key.size() <= 300
         && data.originalPath is string && data.originalPath.size() <= 1000
         && data.originalFilename is string && data.originalFilename.size() <= 400
@@ -68,7 +90,6 @@ service cloud.firestore {
           'trashed', 'trashedAt', 'lastViewedAt', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.ownerId)
-        && data.ownerId == request.auth.uid
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
         && data.drawingIds is list && data.drawingIds.size() <= 5000
         && (data.drawingIds.size() == 0 || (data.drawingIds[0] is string && data.drawingIds[0].size() <= 128))
@@ -89,7 +110,6 @@ service cloud.firestore {
           'ownerId', 'name', 'trashed', 'trashedAt', 'lastViewedAt', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.ownerId)
-        && data.ownerId == request.auth.uid
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
         && data.trashed is bool
         && data.trashedAt is number && data.trashedAt >= 0
@@ -109,7 +129,6 @@ service cloud.firestore {
         ])
         && isValidId(data.ownerId)
         && data.ownerId == ownerId
-        && data.ownerId == request.auth.uid
         && data.totalImages is number && data.totalImages >= 0
         && data.totalBytes is number && data.totalBytes >= 0
         && data.r2PublicBaseUrl is string && data.r2PublicBaseUrl.size() <= 400
@@ -119,58 +138,67 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidApprovedUser(data, emailKey) {
+      return data.keys().hasAll(['email', 'addedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['email', 'addedBy', 'createdAt', 'updatedAt'])
+        && isValidEmailKey(data.email)
+        && data.email == emailKey
+        && isValidId(data.addedBy)
+        && data.addedBy == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /drawings/{drawingId} {
-      allow get: if isVerifiedUser()
-        && isValidId(drawingId)
-        && existing().ownerId == request.auth.uid;
+      allow get: if isValidId(drawingId)
+        && (isOwner() || existing().trashed == false);
 
-      allow list: if isVerifiedUser()
-        && existing().ownerId == request.auth.uid;
+      allow list: if isOwner() || existing().trashed == false;
 
-      allow create: if isVerifiedUser()
+      allow create: if isOwner()
         && isValidId(drawingId)
         && isValidDrawing(incoming())
+        && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isVerifiedUser()
+      allow update: if canEditCollectionsAndTags()
         && isValidId(drawingId)
         && isValidDrawing(incoming())
-        && existing().ownerId == request.auth.uid
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['tagIds', 'aiAnalyzed', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['tagIds', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['trashed', 'trashedAt', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['r2Key', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['dHash', 'width', 'height', 'updatedAt'])
+          (!existing().trashed && incoming().diff(existing()).affectedKeys().hasOnly(['tagIds', 'updatedAt'])) ||
+          (isOwner() && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['tagIds', 'aiAnalyzed', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['trashed', 'trashedAt', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['r2Key', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['dHash', 'width', 'height', 'updatedAt'])
+          ))
         );
 
-      allow delete: if isVerifiedUser()
-        && isValidId(drawingId)
-        && existing().ownerId == request.auth.uid;
+      allow delete: if isOwner()
+        && isValidId(drawingId);
     }
 
     match /collections/{collectionId} {
-      allow get: if isVerifiedUser()
-        && isValidId(collectionId)
-        && existing().ownerId == request.auth.uid;
+      allow get: if isValidId(collectionId)
+        && (isOwner() || existing().trashed == false);
 
-      allow list: if isVerifiedUser()
-        && existing().ownerId == request.auth.uid;
+      allow list: if isOwner() || existing().trashed == false;
 
-      allow create: if isVerifiedUser()
+      allow create: if canEditCollectionsAndTags()
         && isValidId(collectionId)
         && isValidCollection(incoming())
+        && incoming().ownerId == request.auth.uid
+        && (isOwner() || (!incoming().locked && !incoming().trashed))
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isVerifiedUser()
+      allow update: if canEditCollectionsAndTags()
         && isValidId(collectionId)
         && isValidCollection(incoming())
-        && existing().ownerId == request.auth.uid
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().locked == existing().locked
@@ -178,71 +206,66 @@ service cloud.firestore {
         && (
           incoming().diff(existing()).affectedKeys().hasOnly(['lastViewedAt', 'updatedAt']) ||
           (!existing().locked && (
-            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']) ||
-            incoming().diff(existing()).affectedKeys().hasOnly(['drawingIds', 'updatedAt']) ||
-            incoming().diff(existing()).affectedKeys().hasOnly(['drawingIds', 'lastViewedAt', 'updatedAt']) ||
-            incoming().diff(existing()).affectedKeys().hasOnly(['trashed', 'trashedAt', 'updatedAt'])
+            (!existing().trashed && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])) ||
+            (!existing().trashed && incoming().diff(existing()).affectedKeys().hasOnly(['drawingIds', 'updatedAt'])) ||
+            (!existing().trashed && incoming().diff(existing()).affectedKeys().hasOnly(['drawingIds', 'lastViewedAt', 'updatedAt'])) ||
+            (isOwner() && incoming().diff(existing()).affectedKeys().hasOnly(['trashed', 'trashedAt', 'updatedAt']))
           ))
         );
 
-      allow delete: if isVerifiedUser()
+      allow delete: if canEditCollectionsAndTags()
         && isValidId(collectionId)
-        && existing().ownerId == request.auth.uid
-        && !existing().locked;
+        && !existing().locked
+        && (isOwner() || !existing().trashed);
     }
 
     match /tags/{tagId} {
-      allow get: if isVerifiedUser()
-        && isValidId(tagId)
-        && existing().ownerId == request.auth.uid;
+      allow get: if isValidId(tagId)
+        && (isOwner() || existing().trashed == false);
 
-      allow list: if isVerifiedUser()
-        && existing().ownerId == request.auth.uid;
+      allow list: if isOwner() || existing().trashed == false;
 
-      allow create: if isVerifiedUser()
+      allow create: if canEditCollectionsAndTags()
         && isValidId(tagId)
         && isValidTag(incoming())
+        && incoming().ownerId == request.auth.uid
+        && (isOwner() || !incoming().trashed)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isVerifiedUser()
+      allow update: if canEditCollectionsAndTags()
         && isValidId(tagId)
         && isValidTag(incoming())
-        && existing().ownerId == request.auth.uid
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
           incoming().diff(existing()).affectedKeys().hasOnly(['lastViewedAt', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['trashed', 'trashedAt', 'updatedAt'])
+          (!existing().trashed && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])) ||
+          (isOwner() && incoming().diff(existing()).affectedKeys().hasOnly(['trashed', 'trashedAt', 'updatedAt']))
         );
 
-      allow delete: if isVerifiedUser()
+      allow delete: if canEditCollectionsAndTags()
         && isValidId(tagId)
-        && existing().ownerId == request.auth.uid;
+        && (isOwner() || !existing().trashed);
     }
 
     match /archiveMeta/{ownerId} {
-      allow get: if isVerifiedUser()
-        && isValidId(ownerId)
-        && ownerId == request.auth.uid
-        && (resource == null || existing().ownerId == request.auth.uid);
+      allow get: if isValidId(ownerId)
+        && (isOwner() || existing().r2PublicBaseUrl is string);
 
-      allow list: if false;
+      allow list: if isOwner() || existing().r2PublicBaseUrl is string;
 
-      allow create: if isVerifiedUser()
+      allow create: if isOwner()
         && isValidId(ownerId)
         && ownerId == request.auth.uid
         && isValidArchiveMeta(incoming(), ownerId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isVerifiedUser()
+      allow update: if isOwner()
         && isValidId(ownerId)
-        && ownerId == request.auth.uid
         && isValidArchiveMeta(incoming(), ownerId)
-        && existing().ownerId == request.auth.uid
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
@@ -253,6 +276,27 @@ service cloud.firestore {
         );
 
       allow delete: if false;
+    }
+
+    match /approvedUsers/{emailKey} {
+      allow get: if isValidEmailKey(emailKey)
+        && (
+          isOwner() ||
+          (isVerifiedUser() && request.auth.token.email is string && request.auth.token.email.lower() == emailKey)
+        );
+
+      allow list: if isOwner();
+
+      allow create: if isOwner()
+        && isValidEmailKey(emailKey)
+        && isValidApprovedUser(incoming(), emailKey)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isOwner()
+        && isValidEmailKey(emailKey);
     }
   }
 }

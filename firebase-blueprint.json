@@ -229,24 +229,60 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ApprovedUser": {
+      "title": "ApprovedUser",
+      "description": "Owner-managed allowlist record granting a verified Google email permission to create, edit, and delete collections and tags without deleting drawings or accessing trash.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254,
+          "pattern": "^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$"
+        },
+        "addedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "email",
+        "addedBy",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
     "/drawings/{drawingId}": {
       "schema": { "$ref": "#/entities/Drawing" },
-      "description": "Private owner drawing metadata documents."
+      "description": "Publicly readable non-trashed drawing records; owner manages creation/trash/deletion, approved editors may update tagIds."
     },
     "/collections/{collectionId}": {
       "schema": { "$ref": "#/entities/ArchiveCollection" },
-      "description": "Flat user drawing sequences and the locked original directory collection."
+      "description": "Publicly readable non-trashed drawing sequences; owner and approved editors may create, edit, and delete unlocked collections."
     },
     "/tags/{tagId}": {
       "schema": { "$ref": "#/entities/ArchiveTag" },
-      "description": "User and automated drawing tags (including duplicate)."
+      "description": "Publicly readable non-trashed drawing tags; owner and approved editors may create, edit, and delete tags."
     },
     "/archiveMeta/{ownerId}": {
       "schema": { "$ref": "#/entities/ArchiveMeta" },
-      "description": "Per-owner archive storage counters and Cloudflare R2 configuration."
+      "description": "Archive storage counters and public Cloudflare R2 base configuration; writable only by owner."
+    },
+    "/approvedUsers/{emailKey}": {
+      "schema": { "$ref": "#/entities/ApprovedUser" },
+      "description": "Private allowlist of approved Google editor emails managed exclusively by owner; signed-in users may only check their own single document."
     }
   }
 }

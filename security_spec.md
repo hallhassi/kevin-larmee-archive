@@ -1,23 +1,26 @@
-# Firestore Security Specification (Phase 0 TDD)
+# Security Specification — Drawing Archive (Public + Approved Editors + Owner)
 
-## 1. Data Invariants
-1. Every document in `drawings`, `collections`, `tags`, and `archiveMeta` belongs strictly to a single verified Firebase Auth user (`ownerId == request.auth.uid`, `email_verified == true`).
-2. `ownerId` and `createdAt` are immutable after creation; `createdAt == request.time` on create and `updatedAt == request.time` on create and update.
-3. No shadow/ghost fields are permitted (`hasAll` + `hasOnly` on create; action-scoped `affectedKeys().hasOnly(...)` on update).
-4. Document IDs are strictly validated via `isValidId()` (`^[a-zA-Z0-9_\-]+$`, `<= 128` chars) on single-document operations (`get`, `create`, `update`, `delete`).
-5. All strings and arrays enforce strict upper bounds (`tagIds.size() <= 100`, `drawingIds.size() <= 5000`, every string length bounded).
-6. The locked `original` collection (`existing().locked == true`) cannot have its `drawingIds`, `name`, `locked`, or `trashed` modified or be deleted by standard client mutations (only `lastViewedAt` / `updatedAt` may update).
+## 1. Data Invariants & Role Tiers
+- **Owner (`isOwner()`)**: Verified Google user with email `blaise.larmee@gmail.com`. Full CRUD on `drawings`, `collections`, `tags`, `archiveMeta`, and `approvedUsers` (except `locked` collections cannot be deleted).
+- **Approved Editor (`isApprovedEditor()`)**: Verified Google user whose lowercase email exists at `/approvedUsers/{emailKey}`.
+  - Can read all non-trashed `drawings`, `collections`, `tags`, `archiveMeta`, and only their own `/approvedUsers/{ownEmail}` doc.
+  - Can create, edit (`name`, `drawingIds`, `lastViewedAt`), and delete unlocked, non-trashed `collections` and `tags`.
+  - Can apply/remove tags (`tagIds` only) on non-trashed `drawings`.
+  - **Cannot** create, trash, restore, or delete `drawings`, **cannot** read trashed records, **cannot** read or list other users' emails in `/approvedUsers`, **cannot** modify `archiveMeta`.
+- **Public / Unapproved User**:
+  - Read-only access to non-trashed `drawings`, `collections`, `tags`, and `archiveMeta`.
+  - Zero write permissions anywhere; cannot read trashed records or `/approvedUsers`.
 
-## 2. The Dirty Dozen Payloads (Must Return PERMISSION_DENIED)
-1. Unauthenticated read/list on `/drawings`.
-2. Authenticated user with `email_verified: false` creating a drawing.
-3. Authenticated user setting `ownerId` to another user's UID on create.
-4. Authenticated user reading/listing another user's `drawings`, `collections`, `tags`, or `archiveMeta`.
-5. Shadow field injection (`isAdmin: true` or `ghost: 1`) on `drawings` create or update.
-6. Client-forged `createdAt` timestamp (not equal to `request.time`) on create.
-7. Mutating immutable `ownerId` or `createdAt` during update.
-8. Oversized string (`originalPath` > 1000 chars or `name` > 160 chars) on create/update.
-9. Oversized or invalid-type array (`tagIds.size() > 100` or `tagIds: [123]`).
-10. Invalid document ID poisoning (`../../../evil` or >128 chars).
-11. Mutating `drawingIds`, `name`, or deleting a locked collection (`locked: true`).
-12. Creating/updating `/archiveMeta/{otherUid}` where path `{ownerId} != request.auth.uid`.
+## 2. The "Dirty Dozen" Payloads (All Must Return PERMISSION_DENIED)
+1. **Unauthenticated drawing write**: Anonymous user attempts to create/update/delete `/drawings/d1`.
+2. **Approved editor photo deletion**: Approved user attempts `delete` on `/drawings/d1`.
+3. **Approved editor photo trashing**: Approved user attempts `update` setting `trashed: true` on `/drawings/d1`.
+4. **Approved editor reading Trash**: Approved or public user attempts `list` on `/drawings` without `trashed == false` filter or `get` on a trashed drawing.
+5. **Email spoofing**: Unverified token (`email_verified: false`) with email `blaise.larmee@gmail.com` attempts write to `/approvedUsers/x@y.com`.
+6. **PII blanket list on `/approvedUsers`**: Approved user attempts `list` on `/approvedUsers` or `get` on `/approvedUsers/other@gmail.com`.
+7. **Self-approval escalation**: Non-owner attempts to create `/approvedUsers/attacker@gmail.com`.
+8. **Shadow field injection**: Approved user attempts to create a collection with extra field `isAdmin: true`.
+9. **Locked collection tampering**: Approved user attempts to create a collection with `locked: true` or delete the locked `original` collection.
+10. **Owner ID spoofing**: Approved user creates a tag with `ownerId: 'someone-else'` instead of `request.auth.uid`.
+11. **Value poisoning / resource exhaustion**: Approved user updates collection `name` with a 10,000-character string or invalid type (`name: 123`).
+12. **Timestamp forging**: Any user creates/updates a document with client timestamp instead of `request.time`.

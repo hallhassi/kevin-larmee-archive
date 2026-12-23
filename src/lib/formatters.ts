@@ -1,3 +1,4 @@
+import { zipSync } from 'fflate';
 import { getLocalOriginalBlob, getPreview500Blob } from './idbCache';
 import { getOriginalR2Url, getPreview500Url } from './r2Urls';
 import type { ArchiveMeta, Drawing } from '../types/archive';
@@ -83,39 +84,39 @@ export function pickRandomCoverId(ids: string[], seedKey: string): string | null
   return ids[idx];
 }
 
+async function resolveDownloadBlob(drawing: Drawing, meta: ArchiveMeta | null): Promise<Blob | null> {
+  const localOrig = await getLocalOriginalBlob(drawing.id);
+  if (localOrig?.blob) return localOrig.blob;
+
+  const origUrl = getOriginalR2Url(drawing, meta);
+  if (origUrl) {
+    try {
+      const res = await fetch(origUrl, { mode: 'cors' });
+      if (res.ok) return await res.blob();
+    } catch {
+      // Fall back below
+    }
+  }
+
+  const local500 = await getPreview500Blob(drawing.id);
+  if (local500?.blob) return local500.blob;
+
+  const p500 = getPreview500Url(drawing, meta);
+  if (p500) {
+    try {
+      const res = await fetch(p500, { mode: 'cors' });
+      if (res.ok) return await res.blob();
+    } catch {
+      // Skip failed download
+    }
+  }
+
+  return null;
+}
+
 export async function downloadDrawings(drawings: Drawing[], meta: ArchiveMeta | null): Promise<void> {
   for (const drawing of drawings) {
-    let blob: Blob | null = null;
-    const localOrig = await getLocalOriginalBlob(drawing.id);
-    if (localOrig?.blob) {
-      blob = localOrig.blob;
-    } else {
-      const origUrl = getOriginalR2Url(drawing, meta);
-      if (origUrl) {
-        try {
-          const res = await fetch(origUrl, { mode: 'cors' });
-          if (res.ok) blob = await res.blob();
-        } catch {
-          // Fall back below
-        }
-      }
-      if (!blob) {
-        const local500 = await getPreview500Blob(drawing.id);
-        if (local500?.blob) blob = local500.blob;
-      }
-      if (!blob) {
-        const p500 = getPreview500Url(drawing, meta);
-        if (p500) {
-          try {
-            const res = await fetch(p500, { mode: 'cors' });
-            if (res.ok) blob = await res.blob();
-          } catch {
-            // Skip failed download
-          }
-        }
-      }
-    }
-
+    const blob = await resolveDownloadBlob(drawing, meta);
     if (!blob) continue;
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -130,4 +131,57 @@ export async function downloadDrawings(drawings: Drawing[], meta: ArchiveMeta | 
       await new Promise((r) => setTimeout(r, 180));
     }
   }
+}
+
+export async function downloadDrawingsAsZip(
+  drawings: Drawing[],
+  meta: ArchiveMeta | null,
+  zipBaseName: string,
+): Promise<void> {
+  if (drawings.length === 0) return;
+  const files: Record<string, Uint8Array> = {};
+  const usedNames = new Set<string>();
+
+  const CONCURRENCY = 4;
+  for (let i = 0; i < drawings.length; i += CONCURRENCY) {
+    const batch = drawings.slice(i, i + CONCURRENCY);
+    await Promise.all(
+      batch.map(async (drawing) => {
+        const blob = await resolveDownloadBlob(drawing, meta);
+        if (!blob) return;
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        const baseClean =
+          drawing.originalFilename.replace(/[\\/:*?"<>|]/g, '_').trim() || `${drawing.id}.jpg`;
+        let entryName = baseClean;
+        if (usedNames.has(entryName)) {
+          const dotIdx = baseClean.lastIndexOf('.');
+          const stem = dotIdx > 0 ? baseClean.slice(0, dotIdx) : baseClean;
+          const ext = dotIdx > 0 ? baseClean.slice(dotIdx) : '';
+          let n = 2;
+          while (usedNames.has(`${stem}_${n}${ext}`)) n++;
+          entryName = `${stem}_${n}${ext}`;
+        }
+        usedNames.add(entryName);
+        files[entryName] = bytes;
+      }),
+    );
+  }
+
+  if (Object.keys(files).length === 0) return;
+
+  // Store mode (level: 0) is near-instant since images are already compressed
+  const zipped = zipSync(files, { level: 0 });
+  const zipBytes = new Uint8Array(zipped.byteLength);
+  zipBytes.set(zipped);
+  const zipBlob = new Blob([zipBytes], { type: 'application/zip' });
+  const safeZipName =
+    zipBaseName.replace(/[\\/:*?"<>|]/g, '_').trim() || 'archive-selection';
+  const url = URL.createObjectURL(zipBlob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${safeZipName}.zip`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 2500);
 }

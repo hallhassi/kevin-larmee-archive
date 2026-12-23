@@ -14,9 +14,89 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
-import type { ArchiveCollection, ArchiveMeta, ArchiveTag, Drawing } from '../types/archive';
+import type {
+  ApprovedUser,
+  ArchiveCollection,
+  ArchiveMeta,
+  ArchiveTag,
+  Drawing,
+} from '../types/archive';
 
 export const ORIGINAL_COLLECTION_ID = 'original';
+export const OWNER_EMAIL = 'blaise.larmee@gmail.com';
+const EMAIL_KEY_RE = /^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$/;
+
+export function isOwnerEmail(email?: string | null): boolean {
+  return Boolean(email && email.trim().toLowerCase() === OWNER_EMAIL);
+}
+
+export function normalizeEmailKey(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+export function isValidEmailAddress(raw: string): boolean {
+  const clean = normalizeEmailKey(raw);
+  return clean.length >= 3 && clean.length <= 254 && EMAIL_KEY_RE.test(clean);
+}
+
+export async function checkIsApprovedUser(email: string): Promise<boolean> {
+  const emailKey = normalizeEmailKey(email);
+  if (!isValidEmailAddress(emailKey)) return false;
+  try {
+    const snap = await getDoc(doc(db, 'approvedUsers', emailKey));
+    return snap.exists();
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchApprovedUsers(): Promise<ApprovedUser[]> {
+  try {
+    const snap = await getDocs(query(collection(db, 'approvedUsers'), limit(200)));
+    return snap.docs
+      .map((d) => {
+        const data = d.data();
+        return {
+          email: String(data.email ?? d.id),
+          addedBy: String(data.addedBy ?? ''),
+          createdAtMs: tsToMs(data.createdAt),
+        };
+      })
+      .sort((a, b) => a.email.localeCompare(b.email));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'approvedUsers');
+  }
+}
+
+export async function addApprovedUser(email: string, addedByUid: string): Promise<ApprovedUser> {
+  const emailKey = normalizeEmailKey(email);
+  if (!isValidEmailAddress(emailKey)) {
+    throw new Error('Please enter a valid Google email address.');
+  }
+  const path = `approvedUsers/${emailKey}`;
+  try {
+    await setDoc(doc(db, 'approvedUsers', emailKey), {
+      email: emailKey,
+      addedBy: addedByUid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return { email: emailKey, addedBy: addedByUid, createdAtMs: Date.now() };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function removeApprovedUser(email: string): Promise<void> {
+  const emailKey = normalizeEmailKey(email);
+  if (!isValidEmailAddress(emailKey)) return;
+  const path = `approvedUsers/${emailKey}`;
+  try {
+    await deleteDoc(doc(db, 'approvedUsers', emailKey));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
 
 function tsToMs(val: unknown): number {
   if (val instanceof Timestamp) return val.toMillis();
@@ -35,17 +115,21 @@ export function makeId(prefix: string): string {
   return sanitizeDocId(`${prefix}_${Date.now().toString(36)}_${hex}`);
 }
 
-export async function fetchAllArchiveData(uid: string): Promise<{
+export async function fetchAllArchiveData(options: {
+  isOwner: boolean;
+  uid: string | null;
+}): Promise<{
   drawings: Drawing[];
   collections: ArchiveCollection[];
   tags: ArchiveTag[];
   meta: ArchiveMeta;
 }> {
+  const { isOwner, uid } = options;
   let drawings: Drawing[] = [];
   let collections: ArchiveCollection[] = [];
   let tags: ArchiveTag[] = [];
   let meta: ArchiveMeta = {
-    ownerId: uid,
+    ownerId: uid || 'public',
     totalImages: 0,
     totalBytes: 0,
     r2PublicBaseUrl: '',
@@ -53,28 +137,43 @@ export async function fetchAllArchiveData(uid: string): Promise<{
     workerUploadUrl: '',
   };
 
-  const metaRef = doc(db, 'archiveMeta', uid);
+  const drawingsQuery = isOwner
+    ? query(collection(db, 'drawings'), limit(2500))
+    : query(collection(db, 'drawings'), where('trashed', '==', false), limit(2500));
 
-  const [dSnap, cSnap, tSnap, metaSnap] = await Promise.all([
-    getDocs(query(collection(db, 'drawings'), where('ownerId', '==', uid), limit(2500))).catch(
-      (err) => handleFirestoreError(err, OperationType.LIST, 'drawings'),
+  const collectionsQuery = isOwner
+    ? query(collection(db, 'collections'), limit(500))
+    : query(collection(db, 'collections'), where('trashed', '==', false), limit(500));
+
+  const tagsQuery = isOwner
+    ? query(collection(db, 'tags'), limit(500))
+    : query(collection(db, 'tags'), where('trashed', '==', false), limit(500));
+
+  const metaRef = isOwner && uid ? doc(db, 'archiveMeta', uid) : null;
+
+  const [dSnap, cSnap, tSnap, metaDocSnap, metaListSnap] = await Promise.all([
+    getDocs(drawingsQuery).catch((err) =>
+      handleFirestoreError(err, OperationType.LIST, 'drawings'),
     ),
-    getDocs(query(collection(db, 'collections'), where('ownerId', '==', uid), limit(500))).catch(
-      (err) => handleFirestoreError(err, OperationType.LIST, 'collections'),
+    getDocs(collectionsQuery).catch((err) =>
+      handleFirestoreError(err, OperationType.LIST, 'collections'),
     ),
-    getDocs(query(collection(db, 'tags'), where('ownerId', '==', uid), limit(500))).catch((err) =>
+    getDocs(tagsQuery).catch((err) =>
       handleFirestoreError(err, OperationType.LIST, 'tags'),
     ),
-    getDoc(metaRef).catch((err) =>
-      handleFirestoreError(err, OperationType.GET, `archiveMeta/${uid}`),
-    ),
+    metaRef
+      ? getDoc(metaRef).catch(() => null)
+      : Promise.resolve(null),
+    !metaRef
+      ? getDocs(query(collection(db, 'archiveMeta'), limit(1))).catch(() => null)
+      : Promise.resolve(null),
   ]);
 
   drawings = dSnap.docs.map((snap) => {
     const d = snap.data();
     return {
       id: snap.id,
-      ownerId: String(d.ownerId ?? uid),
+      ownerId: String(d.ownerId ?? ''),
       r2Key: String(d.r2Key ?? ''),
       originalPath: String(d.originalPath ?? ''),
       originalFilename: String(d.originalFilename ?? ''),
@@ -97,7 +196,7 @@ export async function fetchAllArchiveData(uid: string): Promise<{
     const c = snap.data();
     return {
       id: snap.id,
-      ownerId: String(c.ownerId ?? uid),
+      ownerId: String(c.ownerId ?? ''),
       name: String(c.name ?? 'Untitled'),
       drawingIds: Array.isArray(c.drawingIds) ? c.drawingIds.map(String) : [],
       locked: Boolean(c.locked),
@@ -114,7 +213,7 @@ export async function fetchAllArchiveData(uid: string): Promise<{
     const t = snap.data();
     return {
       id: snap.id,
-      ownerId: String(t.ownerId ?? uid),
+      ownerId: String(t.ownerId ?? ''),
       name: String(t.name ?? 'tag'),
       trashed: Boolean(t.trashed),
       trashedAt: Number(t.trashedAt ?? 0),
@@ -125,17 +224,24 @@ export async function fetchAllArchiveData(uid: string): Promise<{
   });
 
   const totalBytes = drawings.reduce((s, d) => s + d.sizeBytes, 0);
-  if (metaSnap.exists()) {
-    const m = metaSnap.data();
+  const resolvedMetaSnap =
+    metaDocSnap && metaDocSnap.exists()
+      ? metaDocSnap
+      : metaListSnap && metaListSnap.docs.length > 0
+        ? metaListSnap.docs[0]
+        : null;
+
+  if (resolvedMetaSnap) {
+    const m = resolvedMetaSnap.data();
     meta = {
-      ownerId: uid,
+      ownerId: String(m.ownerId ?? resolvedMetaSnap.id),
       totalImages: Number(m.totalImages ?? drawings.length),
       totalBytes: Number(m.totalBytes ?? totalBytes),
       r2PublicBaseUrl: String(m.r2PublicBaseUrl ?? ''),
       useCfTransform: m.useCfTransform !== false,
       workerUploadUrl: String(m.workerUploadUrl ?? ''),
     };
-  } else {
+  } else if (isOwner && uid && metaRef) {
     meta = {
       ownerId: uid,
       totalImages: drawings.length,
@@ -156,40 +262,51 @@ export async function fetchAllArchiveData(uid: string): Promise<{
     }).catch((err) => {
       console.error('Failed to bootstrap archiveMeta:', err);
     });
+  } else {
+    meta = {
+      ownerId: 'public',
+      totalImages: drawings.length,
+      totalBytes,
+      r2PublicBaseUrl: '',
+      useCfTransform: true,
+      workerUploadUrl: '',
+    };
   }
 
-  // Ensure locked 'original' collection exists for this owner
-  const originalDocId = sanitizeDocId(`${ORIGINAL_COLLECTION_ID}_${uid.slice(0, 12)}`);
-  const hasOriginal = collections.some((c) => c.locked && c.name === 'original');
-  if (!hasOriginal) {
-    const now = Date.now();
-    collections.unshift({
-      id: originalDocId,
-      ownerId: uid,
-      name: 'original',
-      drawingIds: [],
-      locked: true,
-      isAiSuggested: false,
-      trashed: false,
-      trashedAt: 0,
-      lastViewedAt: now,
-      createdAtMs: now,
-      updatedAtMs: now,
-    });
-    void setDoc(doc(db, 'collections', originalDocId), {
-      ownerId: uid,
-      name: 'original',
-      drawingIds: [],
-      locked: true,
-      isAiSuggested: false,
-      trashed: false,
-      trashedAt: 0,
-      lastViewedAt: now,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    }).catch((err) => {
-      console.error('Failed to bootstrap original collection:', err);
-    });
+  // Ensure locked 'original' collection exists when owner signs in
+  if (isOwner && uid) {
+    const originalDocId = sanitizeDocId(`${ORIGINAL_COLLECTION_ID}_${uid.slice(0, 12)}`);
+    const hasOriginal = collections.some((c) => c.locked && c.name === 'original');
+    if (!hasOriginal) {
+      const now = Date.now();
+      collections.unshift({
+        id: originalDocId,
+        ownerId: uid,
+        name: 'original',
+        drawingIds: [],
+        locked: true,
+        isAiSuggested: false,
+        trashed: false,
+        trashedAt: 0,
+        lastViewedAt: now,
+        createdAtMs: now,
+        updatedAtMs: now,
+      });
+      void setDoc(doc(db, 'collections', originalDocId), {
+        ownerId: uid,
+        name: 'original',
+        drawingIds: [],
+        locked: true,
+        isAiSuggested: false,
+        trashed: false,
+        trashedAt: 0,
+        lastViewedAt: now,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }).catch((err) => {
+        console.error('Failed to bootstrap original collection:', err);
+      });
+    }
   }
 
   return { drawings, collections, tags, meta };

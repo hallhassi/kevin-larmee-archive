@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Plus } from 'lucide-react';
+import { Cloud, Plus, Trash2, Upload, Users } from 'lucide-react';
 import { ThumbTile } from './ThumbTile';
 import { getThumbUrl } from '../lib/r2Urls';
 import { pickRandomCoverId } from '../lib/formatters';
@@ -15,7 +15,16 @@ import type {
 
 export interface MiddleRenderItem {
   key: string;
-  itemType: 'drawing' | 'collection' | 'tag' | 'create-collection' | 'create-tag';
+  itemType:
+    | 'drawing'
+    | 'collection'
+    | 'tag'
+    | 'create-collection'
+    | 'create-tag'
+    | 'trash-link'
+    | 'tool-ingest'
+    | 'tool-cloudflare'
+    | 'tool-users';
   id: string;
   drawing?: Drawing;
   collection?: ArchiveCollection;
@@ -40,6 +49,7 @@ interface MiddleViewProps {
   permanentlyDeleted: PermanentlyDeletedRecord[];
   showCreateModal: boolean;
   initialCreateKind: 'collection' | 'tag';
+  renameTarget: { kind: 'collection' | 'tag'; id: string; name: string } | null;
   onScrollCurrentIndex: (index: number) => void;
   onClickItem: (index: number, e: React.MouseEvent) => void;
   onDoubleClickItem: (index: number) => void;
@@ -49,6 +59,8 @@ interface MiddleViewProps {
   onPrunePermanentlyDeleted: (id: string) => void;
   onCommitMiddleCreate: (kind: 'collection' | 'tag', name: string) => void;
   onCancelMiddleCreate: () => void;
+  onCommitRename: (kind: 'collection' | 'tag', id: string, newName: string) => void;
+  onCancelRename: () => void;
   registerScrollToIndex: (fn: (index: number) => void) => void;
   registerMeasureCols: (fn: () => number) => void;
   registerStepRow: (
@@ -76,6 +88,7 @@ export function MiddleView({
   permanentlyDeleted,
   showCreateModal,
   initialCreateKind,
+  renameTarget,
   onScrollCurrentIndex,
   onClickItem,
   onDoubleClickItem,
@@ -85,6 +98,8 @@ export function MiddleView({
   onPrunePermanentlyDeleted,
   onCommitMiddleCreate,
   onCancelMiddleCreate,
+  onCommitRename,
+  onCancelRename,
   registerScrollToIndex,
   registerMeasureCols,
   registerStepRow,
@@ -101,9 +116,21 @@ export function MiddleView({
     Math.max(INITIAL_VISIBLE, currentIndex + 80),
   );
 
-  // Middle view create popup state
+  // Middle view create & rename popup state
   const [createKind, setCreateKind] = useState<'collection' | 'tag'>(initialCreateKind);
   const createInputRef = useRef<HTMLDivElement | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+
+  useEffect(() => {
+    if (renameTarget) {
+      setRenameDraft(renameTarget.name);
+      window.requestAnimationFrame(() => {
+        renameInputRef.current?.focus();
+        renameInputRef.current?.select();
+      });
+    }
+  }, [renameTarget]);
 
   // Confirm empty trash inline (no window.confirm)
   const [confirmEmpty, setConfirmEmpty] = useState(false);
@@ -475,6 +502,50 @@ export function MiddleView({
       );
     }
 
+    // Owner-only Top View tiles: Trash, Import & AI, Cloudflare R2, Approved Users
+    if (
+      item.itemType === 'trash-link' ||
+      item.itemType === 'tool-ingest' ||
+      item.itemType === 'tool-cloudflare' ||
+      item.itemType === 'tool-users'
+    ) {
+      const Icon =
+        item.itemType === 'trash-link'
+          ? Trash2
+          : item.itemType === 'tool-ingest'
+            ? Upload
+            : item.itemType === 'tool-cloudflare'
+              ? Cloud
+              : Users;
+      return (
+        <div
+          key={item.key}
+          ref={setTileEl(globalIdx)}
+          onClick={(e) => {
+            e.stopPropagation();
+            onClickItem(globalIdx, e);
+          }}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            onDoubleClickItem(globalIdx);
+          }}
+          className={`w-[150px] flex flex-col items-center cursor-pointer select-none ${outlineClass}`}
+        >
+          <div className="w-[150px] h-[150px] border border-[var(--border)] bg-[var(--surface)]/45 hover:bg-[var(--surface)] flex items-center justify-center text-[var(--muted)]">
+            <Icon size={24} strokeWidth={1.5} />
+          </div>
+          <div className="mt-1 w-full text-center text-xs truncate">
+            {item.label}
+            {typeof item.count === 'number' && (
+              <span className="ml-1 font-mono text-[10px] text-[var(--muted)]">
+                {item.count}
+              </span>
+            )}
+          </div>
+        </div>
+      );
+    }
+
     const thumbDrawingId =
       item.itemType === 'drawing' ? item.id : item.coverDrawingId ?? null;
     const thumbDrawing = thumbDrawingId ? drawingById.get(thumbDrawingId) : undefined;
@@ -538,12 +609,22 @@ export function MiddleView({
     if (isTopLevel) {
       const collectionEntries: Array<{ item: MiddleRenderItem; globalIdx: number }> = [];
       const tagEntries: Array<{ item: MiddleRenderItem; globalIdx: number }> = [];
+      const trashEntries: Array<{ item: MiddleRenderItem; globalIdx: number }> = [];
+      const toolEntries: Array<{ item: MiddleRenderItem; globalIdx: number }> = [];
 
       visibleItems.forEach((item, idx) => {
         if (item.itemType === 'collection' || item.itemType === 'create-collection') {
           collectionEntries.push({ item, globalIdx: idx });
         } else if (item.itemType === 'tag' || item.itemType === 'create-tag') {
           tagEntries.push({ item, globalIdx: idx });
+        } else if (item.itemType === 'trash-link') {
+          trashEntries.push({ item, globalIdx: idx });
+        } else if (
+          item.itemType === 'tool-ingest' ||
+          item.itemType === 'tool-cloudflare' ||
+          item.itemType === 'tool-users'
+        ) {
+          toolEntries.push({ item, globalIdx: idx });
         }
       });
 
@@ -567,6 +648,28 @@ export function MiddleView({
               </div>
               <div className="flex flex-wrap justify-center md:justify-start gap-4">
                 {tagEntries.map(({ item, globalIdx }) => renderTile(item, globalIdx))}
+              </div>
+            </section>
+          )}
+
+          {trashEntries.length > 0 && (
+            <section className="space-y-3">
+              <div className="text-xs font-mono text-[var(--muted)] border-b border-[var(--border)] pb-1 text-center md:text-left">
+                trash
+              </div>
+              <div className="flex flex-wrap justify-center md:justify-start gap-4">
+                {trashEntries.map(({ item, globalIdx }) => renderTile(item, globalIdx))}
+              </div>
+            </section>
+          )}
+
+          {toolEntries.length > 0 && (
+            <section className="space-y-3">
+              <div className="text-xs font-mono text-[var(--muted)] border-b border-[var(--border)] pb-1 text-center md:text-left">
+                archive
+              </div>
+              <div className="flex flex-wrap justify-center md:justify-start gap-4">
+                {toolEntries.map(({ item, globalIdx }) => renderTile(item, globalIdx))}
               </div>
             </section>
           )}
@@ -817,6 +920,56 @@ export function MiddleView({
               <span>Enter to create · Tab to switch · Esc to cancel</span>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Rename Collection/Tag modal */}
+      {renameTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+          onClick={onCancelRename}
+        >
+          <form
+            className="w-full max-w-sm bg-[var(--bg)] border border-[var(--fg)] p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault();
+              const nextName = renameDraft.trim();
+              if (nextName && nextName !== renameTarget.name) {
+                onCommitRename(renameTarget.kind, renameTarget.id, nextName);
+              } else {
+                onCancelRename();
+              }
+            }}
+          >
+            <div className="text-xs font-bold">
+              rename {renameTarget.kind}
+            </div>
+            <input
+              ref={renameInputRef}
+              type="text"
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              onKeyDown={(e) => {
+                e.stopPropagation();
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  onCancelRename();
+                }
+              }}
+              maxLength={renameTarget.kind === 'collection' ? 160 : 120}
+              className="w-full border-b border-[var(--fg)] bg-transparent py-1 text-base outline-none"
+            />
+            <div className="flex items-center justify-between text-[11px] text-[var(--muted)]">
+              <span>Enter to save · Esc to cancel</span>
+              <button
+                type="submit"
+                className="text-[var(--fg)] underline cursor-pointer"
+              >
+                save
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>
