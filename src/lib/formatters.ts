@@ -1,6 +1,6 @@
 import { zipSync } from 'fflate';
 import { getLocalOriginalBlob, getPreview500Blob } from './idbCache';
-import { getOriginalR2Url, getPreview500Url } from './r2Urls';
+import { getOriginalR2Url, getPreview500Url, getThumbUrl } from './r2Urls';
 import type { ArchiveMeta, Drawing } from '../types/archive';
 
 export const R2_FREE_TIER_BYTES = 10 * 1024 * 1024 * 1024; // 10 GB
@@ -184,4 +184,86 @@ export async function downloadDrawingsAsZip(
   a.click();
   document.body.removeChild(a);
   setTimeout(() => URL.revokeObjectURL(url), 2500);
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+export function buildExternalGalleryMarkup(
+  drawings: Drawing[],
+  meta: ArchiveMeta | null,
+): string | null {
+  const imgLines: string[] = [];
+  for (const d of drawings) {
+    const fullUrl = getPreview500Url(d, meta) || getOriginalR2Url(d, meta);
+    const thumbUrl = getThumbUrl(d, meta) || fullUrl;
+    if (!fullUrl || !thumbUrl) continue;
+    const filenameAttr = d.originalFilename
+      ? ` data-filename="${escapeHtmlAttr(d.originalFilename)}"`
+      : '';
+    imgLines.push(
+      `  <img src="${escapeHtmlAttr(fullUrl)}" data-thumb-src="${escapeHtmlAttr(thumbUrl)}" data-full-src="${escapeHtmlAttr(fullUrl)}"${filenameAttr}>`,
+    );
+  }
+  if (imgLines.length === 0) return null;
+  return `<div data-external-gallery="gallery">\n${imgLines.join('\n')}\n</div>`;
+}
+
+export async function copyDrawingsToExternalClipboard(
+  drawings: Drawing[],
+  meta: ArchiveMeta | null,
+): Promise<boolean> {
+  const markup = buildExternalGalleryMarkup(drawings, meta);
+  if (!markup) return false;
+
+  if (typeof navigator !== 'undefined' && navigator.clipboard) {
+    try {
+      if (typeof ClipboardItem !== 'undefined' && typeof navigator.clipboard.write === 'function') {
+        const item = new ClipboardItem({
+          'text/plain': new Blob([markup], { type: 'text/plain' }),
+          'text/html': new Blob([markup], { type: 'text/html' }),
+        });
+        await navigator.clipboard.write([item]);
+        return true;
+      }
+    } catch {
+      // Fall through to writeText / execCommand fallback
+    }
+    try {
+      if (typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(markup);
+        return true;
+      }
+    } catch {
+      // Fall through to execCommand fallback
+    }
+  }
+
+  try {
+    const onCopy = (ev: ClipboardEvent) => {
+      ev.preventDefault();
+      ev.clipboardData?.setData('text/plain', markup);
+      ev.clipboardData?.setData('text/html', markup);
+    };
+    document.addEventListener('copy', onCopy, { once: true });
+    const ta = document.createElement('textarea');
+    ta.value = markup;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    document.removeEventListener('copy', onCopy);
+    return ok;
+  } catch {
+    return false;
+  }
 }

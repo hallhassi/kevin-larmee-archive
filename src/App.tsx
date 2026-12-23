@@ -26,6 +26,7 @@ import {
 } from './lib/idbCache';
 import { deleteFromR2Worker, getPreview500Url } from './lib/r2Urls';
 import {
+  copyDrawingsToExternalClipboard,
   downloadDrawings,
   downloadDrawingsAsZip,
   pickRandomCoverId,
@@ -1011,33 +1012,43 @@ export default function App() {
     [canEdit, drawings, getSelectedMiddleItems, pushUndo],
   );
 
-  // Copy (yank: 'y' / Ctrl+C)
+  // Copy (yank: 'y' / Ctrl+C) — copies external gallery markup to system clipboard AND preserves internal clipboard
   const handleCopy = useCallback(() => {
-    if (!canEdit) return;
     const selected = getSelectedMiddleItems();
-    const drawingIds = selected.filter((s) => s.itemType === 'drawing').map((s) => s.id);
-    if (drawingIds.length > 0) {
-      setClipboard({
-        mode: 'copy',
-        itemType: 'drawing',
-        ids: drawingIds,
-        sourceCategory: activeCategory,
-      });
-      flashToast(`Copied ${drawingIds.length} image(s)`);
+    const selectedDrawings = selected
+      .filter((s) => s.itemType === 'drawing' && s.drawing)
+      .map((s) => s.drawing!);
+    if (selectedDrawings.length > 0) {
+      void copyDrawingsToExternalClipboard(selectedDrawings, meta);
+      if (canEdit) {
+        setClipboard({
+          mode: 'copy',
+          itemType: 'drawing',
+          ids: selectedDrawings.map((d) => d.id),
+          sourceCategory: activeCategory,
+        });
+      }
+      flashToast(`Copied ${selectedDrawings.length} image(s)`);
       return;
     }
 
     const firstCat = selected.find((s) => s.itemType === 'collection' || s.itemType === 'tag');
     if (firstCat && (firstCat.itemType === 'collection' || firstCat.itemType === 'tag')) {
-      setClipboard({
-        mode: 'copy',
-        itemType: firstCat.itemType,
-        ids: [firstCat.id],
-        sourceCategory: null,
-      });
+      const { drawings: catDrawings } = resolveTopSelectedDrawings();
+      if (catDrawings.length > 0) {
+        void copyDrawingsToExternalClipboard(catDrawings, meta);
+      }
+      if (canEdit) {
+        setClipboard({
+          mode: 'copy',
+          itemType: firstCat.itemType,
+          ids: [firstCat.id],
+          sourceCategory: null,
+        });
+      }
       flashToast(`Yanked ${firstCat.label || firstCat.id}`);
     }
-  }, [canEdit, getSelectedMiddleItems, activeCategory, flashToast]);
+  }, [canEdit, getSelectedMiddleItems, resolveTopSelectedDrawings, meta, activeCategory, flashToast]);
 
   // Cut ('d' / Ctrl+X)
   const handleCut = useCallback(async () => {
@@ -1049,8 +1060,13 @@ export default function App() {
     }
 
     const selected = getSelectedMiddleItems();
-    const drawingIds = selected.filter((s) => s.itemType === 'drawing').map((s) => s.id);
+    const selectedDrawings = selected
+      .filter((s) => s.itemType === 'drawing' && s.drawing)
+      .map((s) => s.drawing!);
+    const drawingIds = selectedDrawings.map((d) => d.id);
     if (drawingIds.length === 0) return;
+
+    void copyDrawingsToExternalClipboard(selectedDrawings, meta);
 
     const idSet = new Set(drawingIds);
     const firstRemovedIdx = middleItems.findIndex((it) => idSet.has(it.id));
@@ -1145,6 +1161,7 @@ export default function App() {
     activeCollectionObj,
     activeTagObj,
     drawings,
+    meta,
     pushUndo,
     flashToast,
   ]);
@@ -1851,6 +1868,102 @@ export default function App() {
     goTop,
   ]);
 
+  // Browser Back button mirrors Escape hierarchy (without trapping Top View)
+  const escapeDepth =
+    (viewLevel === 'middle' || viewLevel === 'bottom' ? 1 : 0) +
+    (viewLevel === 'bottom' ? 1 : 0) +
+    (middleSelectedKeys.size > 1 || mobileCtrlArmed || mobileShiftArmed ? 1 : 0) +
+    (taggingOpen ? 1 : 0) +
+    (renameTarget ? 1 : 0) +
+    (showMiddleCreateModal ? 1 : 0) +
+    (ingestOpen ? 1 : 0) +
+    (cloudflareOpen ? 1 : 0) +
+    (approvedUsersOpen ? 1 : 0);
+
+  const handleEscapeRef = useRef(handleEscape);
+  handleEscapeRef.current = handleEscape;
+  const escapeDepthRef = useRef(escapeDepth);
+  escapeDepthRef.current = escapeDepth;
+  const pushedHistoryDepthRef = useRef(0);
+  const silentHistoryPopCountRef = useRef(0);
+
+  // Clear any stale escape-depth state persisted across a hard reload
+  useEffect(() => {
+    try {
+      if (typeof window.history.state?.archiveEscapeDepth === 'number') {
+        window.history.replaceState(null, '', window.location.href);
+      }
+    } catch {
+      // ignore restricted history environments
+    }
+  }, []);
+
+  // Listen for browser Back / swipe-back (`popstate`) and invoke Escape
+  useEffect(() => {
+    const onPopState = (e: PopStateEvent) => {
+      const stateDepth =
+        typeof e.state?.archiveEscapeDepth === 'number' ? e.state.archiveEscapeDepth : 0;
+
+      if (silentHistoryPopCountRef.current > 0) {
+        silentHistoryPopCountRef.current -= 1;
+        pushedHistoryDepthRef.current = stateDepth;
+        if (
+          silentHistoryPopCountRef.current === 0 &&
+          escapeDepthRef.current > pushedHistoryDepthRef.current
+        ) {
+          try {
+            while (pushedHistoryDepthRef.current < escapeDepthRef.current) {
+              pushedHistoryDepthRef.current += 1;
+              window.history.pushState(
+                { archiveEscapeDepth: pushedHistoryDepthRef.current },
+                '',
+                window.location.href,
+              );
+            }
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+
+      if (stateDepth < pushedHistoryDepthRef.current) {
+        pushedHistoryDepthRef.current = stateDepth;
+        handleEscapeRef.current();
+      } else {
+        pushedHistoryDepthRef.current = stateDepth;
+      }
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  // Keep browser history depth synchronized with current escape depth
+  useEffect(() => {
+    if (silentHistoryPopCountRef.current > 0) return;
+
+    try {
+      if (escapeDepth > pushedHistoryDepthRef.current) {
+        while (pushedHistoryDepthRef.current < escapeDepth) {
+          pushedHistoryDepthRef.current += 1;
+          window.history.pushState(
+            { archiveEscapeDepth: pushedHistoryDepthRef.current },
+            '',
+            window.location.href,
+          );
+        }
+      } else if (escapeDepth < pushedHistoryDepthRef.current) {
+        const delta = escapeDepth - pushedHistoryDepthRef.current;
+        pushedHistoryDepthRef.current = escapeDepth;
+        silentHistoryPopCountRef.current += 1;
+        window.history.go(delta);
+      }
+    } catch {
+      // ignore restricted history environments
+    }
+  }, [escapeDepth]);
+
   // Enter action
   const handleEnter = useCallback(() => {
     if (taggingOpen) {
@@ -2058,10 +2171,9 @@ export default function App() {
       const selectedItems = getSelectedMiddleItems();
       const hasSelectedDrawings = selectedItems.some((it) => it.itemType === 'drawing');
       const hasCopyableItem =
-        canEdit &&
-        (viewLevel === 'top'
+        viewLevel === 'top'
           ? selectedItems.some((it) => it.itemType === 'collection' || it.itemType === 'tag')
-          : hasSelectedDrawings);
+          : hasSelectedDrawings;
       const hasCuttableItem =
         canEdit &&
         viewLevel !== 'top' &&
@@ -2428,10 +2540,9 @@ export default function App() {
       : getSelectedMiddleItems().filter((it) => it.itemType === 'drawing').length;
 
   const canCopy =
-    canEdit &&
-    (viewLevel === 'top'
+    viewLevel === 'top'
       ? getSelectedMiddleItems().some((it) => it.itemType === 'collection' || it.itemType === 'tag')
-      : selectedDownloadCount > 0);
+      : selectedDownloadCount > 0;
   const canCut =
     canEdit &&
     viewLevel === 'middle' &&
@@ -2544,6 +2655,10 @@ export default function App() {
           renameTarget={renameTarget}
           onScrollCurrentIndex={handleMiddleScrollCurrent}
           onClickItem={handleMiddleClickItem}
+          onDoubleClickItem={(idx) => {
+            if (mobileShiftArmed || mobileCtrlArmed) return;
+            enterBottomAtIndex(idx);
+          }}
           onLongHoldItem={(idx) => enterBottomAtIndex(idx)}
           onClearSelection={handleClearSelection}
           onEmptyTrash={isOwner ? () => void handleEmptyTrash() : undefined}

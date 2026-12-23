@@ -52,6 +52,7 @@ interface MiddleViewProps {
   renameTarget: { kind: 'collection' | 'tag'; id: string; name: string } | null;
   onScrollCurrentIndex: (index: number) => void;
   onClickItem: (index: number, e: React.MouseEvent) => void;
+  onDoubleClickItem: (index: number, e: React.MouseEvent) => void;
   onLongHoldItem: (index: number) => void;
   onClearSelection: () => void;
   onEmptyTrash?: () => void;
@@ -90,6 +91,7 @@ export function MiddleView({
   renameTarget,
   onScrollCurrentIndex,
   onClickItem,
+  onDoubleClickItem,
   onLongHoldItem,
   onClearSelection,
   onEmptyTrash,
@@ -107,6 +109,7 @@ export function MiddleView({
   const tileRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
   const suppressScrollUntil = useRef<number>(0);
+  const mountedAtRef = useRef<number>(Date.now());
 
   // Only unlocked Middle View collections and tags allow scrolling slightly above row 0 to paste at index 0
   const canPrepend =
@@ -571,6 +574,12 @@ export function MiddleView({
         }}
         onDoubleClick={(e) => {
           e.stopPropagation();
+          endLongHold();
+          if (Date.now() - mountedAtRef.current < 250) return;
+          if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+          if (item.itemType === 'drawing') {
+            onDoubleClickItem(globalIdx, e);
+          }
         }}
         className={`w-[150px] flex flex-col items-center cursor-pointer select-none ${outlineClass}`}
       >
