@@ -567,9 +567,73 @@ export default function App() {
     [activeCategory, topGridItems],
   );
 
+  // Resolve initial index & key for a category's displayed cover image (defaults to index 0 if none)
+  const resolveCategoryCoverTarget = useCallback(
+    (
+      cat: CategoryRef,
+      explicitCoverDrawingId?: string | null,
+    ): { index: number; key: string | null } => {
+      if (cat.kind === 'trash') return { index: 0, key: null };
+
+      let coverId = explicitCoverDrawingId ?? null;
+      if (!coverId && cat.id) {
+        const topItem = topGridItems.find((it) => it.itemType === cat.kind && it.id === cat.id);
+        coverId = topItem?.coverDrawingId ?? null;
+      }
+
+      const activeDrawings = drawings.filter((d) => !d.trashed);
+      let orderedIds: string[] = [];
+
+      if (cat.kind === 'collection' && cat.id) {
+        const col =
+          cat.id === SYNTHETIC_ORIGINAL_ID
+            ? originalCollection
+            : collections.find((c) => c.id === cat.id) || null;
+        if (cat.id === SYNTHETIC_ORIGINAL_ID || col?.locked) {
+          orderedIds = [...activeDrawings]
+            .sort((a, b) =>
+              a.originalPath.localeCompare(b.originalPath, undefined, { numeric: true }),
+            )
+            .map((d) => d.id);
+        } else if (col) {
+          const byId = new Map(drawings.map((d) => [d.id, d]));
+          orderedIds = col.drawingIds.filter((id) => {
+            const d = byId.get(id);
+            return Boolean(d && (!d.trashed || col.trashed));
+          });
+        }
+      } else if (cat.kind === 'tag' && cat.id) {
+        const tag = tags.find((t) => t.id === cat.id) || null;
+        if (tag) {
+          orderedIds = drawings
+            .filter((d) => (!d.trashed || tag.trashed) && d.tagIds.includes(tag.id))
+            .sort((a, b) => b.createdAtMs - a.createdAtMs)
+            .map((d) => d.id);
+        }
+      }
+
+      if (orderedIds.length === 0) return { index: 0, key: null };
+
+      if (coverId) {
+        const foundIdx = orderedIds.indexOf(coverId);
+        if (foundIdx >= 0) {
+          return { index: foundIdx, key: `drawing:${coverId}` };
+        }
+      }
+
+      return { index: 0, key: `drawing:${orderedIds[0]}` };
+    },
+    [topGridItems, drawings, collections, tags, originalCollection],
+  );
+
   // Enter a category into Middle View (records previous non-top place for 'v' toggling)
   const enterCategory = useCallback(
-    (cat: CategoryRef, recordHistory = true, restoreSavedPosition = false) => {
+    (
+      cat: CategoryRef,
+      recordHistory = true,
+      restoreSavedPosition = false,
+      coverDrawingId?: string | null,
+    ) => {
       if (cat.kind === 'trash' && !isOwner) return;
       if (viewLevel === 'middle' || viewLevel === 'bottom') {
         const prevCatKey = `${activeCategory.kind}:${activeCategory.id || ''}`;
@@ -604,9 +668,10 @@ export default function App() {
 
       const targetKey = `${cat.kind}:${cat.id || ''}`;
       const savedPos = restoreSavedPosition ? lastPosByCategoryRef.current.get(targetKey) : undefined;
-      const nextIndex = savedPos ? savedPos.index : 0;
+      const targetPos = savedPos ?? resolveCategoryCoverTarget(cat, coverDrawingId);
+      const nextIndex = targetPos.index;
       const nextSelected =
-        savedPos && savedPos.index >= 0 && savedPos.key ? new Set([savedPos.key]) : new Set<string>();
+        targetPos.index >= 0 && targetPos.key ? new Set([targetPos.key]) : new Set<string>();
 
       middleDesiredColXRef.current = null;
       setActiveCategory(cat);
@@ -616,7 +681,15 @@ export default function App() {
       setShiftAnchorIndex(null);
       setTaggingOpen(false);
     },
-    [viewLevel, activeCategory, middleCurrentIndex, middleItems, isOwner, canEdit],
+    [
+      viewLevel,
+      activeCategory,
+      middleCurrentIndex,
+      middleItems,
+      isOwner,
+      canEdit,
+      resolveCategoryCoverTarget,
+    ],
   );
 
   const openOriginalCollection = useCallback(() => {
@@ -679,11 +752,11 @@ export default function App() {
         return;
       }
       if (item.itemType === 'collection') {
-        enterCategory({ kind: 'collection', id: item.id });
+        enterCategory({ kind: 'collection', id: item.id }, true, false, item.coverDrawingId);
         return;
       }
       if (item.itemType === 'tag') {
-        enterCategory({ kind: 'tag', id: item.id });
+        enterCategory({ kind: 'tag', id: item.id }, true, false, item.coverDrawingId);
         return;
       }
       setMiddleCurrentIndex(idx);
@@ -827,6 +900,9 @@ export default function App() {
           item.itemType === 'collection'
             ? { kind: 'collection', id: item.id }
             : { kind: 'tag', id: item.id },
+          true,
+          false,
+          item.coverDrawingId,
         );
         return;
       }
