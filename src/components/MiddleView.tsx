@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Cloud, Plus, Trash2, Upload, Users } from 'lucide-react';
+import { Cloud, Trash2, Upload, Users } from 'lucide-react';
 import { ThumbTile } from './ThumbTile';
 import { getThumbUrl } from '../lib/r2Urls';
 import { pickRandomCoverId } from '../lib/formatters';
@@ -52,7 +52,6 @@ interface MiddleViewProps {
   renameTarget: { kind: 'collection' | 'tag'; id: string; name: string } | null;
   onScrollCurrentIndex: (index: number) => void;
   onClickItem: (index: number, e: React.MouseEvent) => void;
-  onDoubleClickItem: (index: number) => void;
   onLongHoldItem: (index: number) => void;
   onClearSelection: () => void;
   onEmptyTrash?: () => void;
@@ -72,8 +71,8 @@ interface MiddleViewProps {
   ) => void;
 }
 
-const INITIAL_VISIBLE = 120;
-const VISIBLE_CHUNK = 120;
+const INITIAL_VISIBLE = 200;
+const VISIBLE_CHUNK = 200;
 
 export function MiddleView({
   isTopLevel = false,
@@ -91,7 +90,6 @@ export function MiddleView({
   renameTarget,
   onScrollCurrentIndex,
   onClickItem,
-  onDoubleClickItem,
   onLongHoldItem,
   onClearSelection,
   onEmptyTrash,
@@ -107,9 +105,12 @@ export function MiddleView({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const gridRef = useRef<HTMLDivElement | null>(null);
   const tileRefs = useRef<Map<number, HTMLDivElement>>(new Map());
-  const sentinelRef = useRef<HTMLDivElement | null>(null);
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
   const suppressScrollUntil = useRef<number>(0);
+
+  // Only unlocked Middle View collections and tags allow scrolling slightly above row 0 to paste at index 0
+  const canPrepend =
+    !isTopLevel && !isLockedOriginal && activeCategory.kind !== 'trash';
 
   // Progressive infinite scroll window (pairs with ThumbTile bidirectional IO unmounting so RAM stays flat)
   const [visibleCount, setVisibleCount] = useState<number>(() =>
@@ -171,7 +172,7 @@ export function MiddleView({
           }
         }
       },
-      { root, rootMargin: '600px' },
+      { root, rootMargin: '1600px' },
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
@@ -263,7 +264,7 @@ export function MiddleView({
       const nextRowIdx = curRowIdx + delta;
 
       if (nextRowIdx < 0) {
-        return { nextIndex: -1, colX: targetX };
+        return { nextIndex: canPrepend ? -1 : fromIndex, colX: targetX };
       }
 
       if (nextRowIdx >= rows.length) {
@@ -280,7 +281,7 @@ export function MiddleView({
       );
       return { nextIndex: best.idx, colX: targetX };
     });
-  }, [registerStepRow, visibleCount, items.length]);
+  }, [registerStepRow, canPrepend, visibleCount, items.length]);
 
   // Tracks the visual row currently locked for horizontal (j/k) navigation without vertical scroll
   const activeRowIndicesRef = useRef<number[] | null>(null);
@@ -293,13 +294,8 @@ export function MiddleView({
 
       if (globalIndex === -1) {
         activeRowIndicesRef.current = null;
-        const sEl = sentinelRef.current;
-        if (!sEl) return;
         suppressScrollUntil.current = Date.now() + 160;
-        const sRect = sEl.getBoundingClientRect();
-        const targetTop =
-          container.scrollTop + (sRect.top - cRect.top) - cRect.height / 2 + sRect.height / 2;
-        container.scrollTop = Math.max(0, targetTop);
+        container.scrollTop = 0;
         return;
       }
 
@@ -345,15 +341,15 @@ export function MiddleView({
         container.scrollTop = Math.max(0, targetTop);
       }
     },
-    [],
+    [isTopLevel],
   );
 
-  // Register programmatic scroll-to-index (including -1 sentinel)
+  // Register programmatic scroll-to-index (including -1 sentinel in Middle View)
   useEffect(() => {
     registerScrollToIndex((idx: number) => scrollToIndexInstant(idx, 'navigate'));
   }, [registerScrollToIndex, scrollToIndexInstant, visibleItems.length]);
 
-  // Synchronously position scroll on mount (e.g., returning from Bottom View) to exact current image
+  // Synchronously position scroll on mount to exact current item
   const initialMountIndexRef = useRef(currentIndex);
   useLayoutEffect(() => {
     scrollToIndexInstant(initialMountIndexRef.current, 'return');
@@ -373,17 +369,6 @@ export function MiddleView({
         const cRect = container.getBoundingClientRect();
         const centerY = cRect.top + cRect.height / 2;
 
-        // Check discrete pre-first deselection/prepending zone
-        if (sentinelRef.current) {
-          const sRect = sentinelRef.current.getBoundingClientRect();
-          const sMid = sRect.top + sRect.height / 2;
-          if (centerY <= sMid + 28) {
-            activeRowIndicesRef.current = null;
-            if (currentIndex !== -1) onScrollCurrentIndex(-1);
-            return;
-          }
-        }
-
         const rows: Array<{ top: number; bottom: number; midY: number; indices: number[] }> = [];
         const entries = Array.from(tileRefs.current.entries()).sort((a, b) => a[0] - b[0]);
 
@@ -401,6 +386,13 @@ export function MiddleView({
         }
 
         if (rows.length === 0) return;
+
+        // In unlocked Middle View collections/tags, scrolling slightly above row 0 enters index -1 (paste at beginning)
+        if (canPrepend && centerY < rows[0].top) {
+          activeRowIndicesRef.current = null;
+          if (currentIndex !== -1) onScrollCurrentIndex(-1);
+          return;
+        }
 
         let closestRow = rows[0];
         let bestRowDist = Math.abs(rows[0].midY - centerY);
@@ -430,7 +422,7 @@ export function MiddleView({
       container.removeEventListener('scroll', handleScroll);
       if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [currentIndex, onScrollCurrentIndex]);
+  }, [canPrepend, currentIndex, onScrollCurrentIndex]);
 
   const setTileEl = (globalIdx: number) => (el: HTMLDivElement | null) => {
     if (el) tileRefs.current.set(globalIdx, el);
@@ -480,23 +472,28 @@ export function MiddleView({
             ? 'outline-selected'
             : '';
 
-    // Grey selection-style '+' tile at the end of collections & tags
+    // 'new' tile styled identically to an empty collection (e.g., 'liked')
     if (item.itemType === 'create-collection' || item.itemType === 'create-tag') {
+      const labelText = item.label || 'new';
       return (
         <div
           key={item.key}
           ref={setTileEl(globalIdx)}
           onClick={(e) => {
             e.stopPropagation();
+            if (e.detail >= 2) return;
             onClickItem(globalIdx, e);
+          }}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
           }}
           className={`w-[150px] flex flex-col items-center cursor-pointer select-none ${outlineClass}`}
         >
-          <div className="w-[150px] h-[150px] border border-dotted border-[var(--muted)] bg-[var(--surface)]/45 hover:bg-[var(--surface)] flex items-center justify-center text-[var(--muted)]">
-            <Plus size={26} strokeWidth={1.5} />
+          <div className="w-[150px] h-[150px] flex items-center justify-center bg-[var(--surface)] text-[var(--muted)] text-xs select-none overflow-hidden">
+            <span className="truncate px-2">{labelText}</span>
           </div>
-          <div className="mt-1 w-full text-center text-xs text-[var(--muted)] truncate">
-            {item.label || 'new'}
+          <div className="mt-1 w-full text-center text-xs truncate">
+            {labelText}
           </div>
         </div>
       );
@@ -523,11 +520,11 @@ export function MiddleView({
           ref={setTileEl(globalIdx)}
           onClick={(e) => {
             e.stopPropagation();
+            if (e.detail >= 2) return;
             onClickItem(globalIdx, e);
           }}
           onDoubleClick={(e) => {
             e.stopPropagation();
-            onDoubleClickItem(globalIdx);
           }}
           className={`w-[150px] flex flex-col items-center cursor-pointer select-none ${outlineClass}`}
         >
@@ -565,6 +562,7 @@ export function MiddleView({
         onPointerCancel={endLongHold}
         onClick={(e) => {
           e.stopPropagation();
+          if (e.detail >= 2) return;
           if (didLongHold.current) {
             didLongHold.current = false;
             return;
@@ -573,7 +571,6 @@ export function MiddleView({
         }}
         onDoubleClick={(e) => {
           e.stopPropagation();
-          onDoubleClickItem(globalIdx);
         }}
         className={`w-[150px] flex flex-col items-center cursor-pointer select-none ${outlineClass}`}
       >
@@ -789,24 +786,25 @@ export function MiddleView({
 
   return (
     <div className="flex-1 flex flex-col min-h-0 bg-[var(--bg)] text-[var(--fg)]">
-      {/* Main infinite-scroll grid with restored vertical centering margins for scroll selection */}
+      {/* Main infinite-scroll grid (above-first-item scroll buffer only in Middle View, not Top View) */}
       <div
         ref={scrollRef}
-        onClick={() => onClearSelection()}
+        onClick={(e) => {
+          if (e.detail >= 2) return;
+          onClearSelection();
+        }}
         className="flex-1 overflow-y-auto px-2 md:px-6"
       >
-        <div ref={gridRef} className="max-w-[1400px] mx-auto pt-[44vh] pb-[48vh]">
-          {/* Discrete deselection / prepending zone above top item (no outline or text) */}
-          <div
-            ref={sentinelRef}
-            onClick={(e) => {
-              e.stopPropagation();
-              onScrollCurrentIndex(-1);
-              onClearSelection();
-            }}
-            aria-hidden="true"
-            className="h-7 mb-4 cursor-pointer"
-          />
+        <div
+          ref={gridRef}
+          className={`max-w-[1400px] mx-auto pb-[50vh] ${
+            isTopLevel
+              ? 'pt-[calc(50vh-57px)]'
+              : canPrepend
+                ? 'pt-[calc(50vh+14px)]'
+                : 'pt-[calc(50vh-35px)]'
+          }`}
+        >
 
           {items.length === 0 ? (
             <div className="py-16 text-center text-sm text-[var(--muted)]">

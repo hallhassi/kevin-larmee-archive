@@ -165,7 +165,10 @@ export async function fetchAllArchiveData(options: {
       ? getDoc(metaRef).catch(() => null)
       : Promise.resolve(null),
     !metaRef
-      ? getDocs(query(collection(db, 'archiveMeta'), limit(1))).catch(() => null)
+      ? getDocs(query(collection(db, 'archiveMeta'), limit(1))).catch((err) => {
+          console.error('Failed to load public archiveMeta:', err);
+          return null;
+        })
       : Promise.resolve(null),
   ]);
 

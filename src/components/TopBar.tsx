@@ -3,8 +3,6 @@ import {
   Download,
   Eclipse,
   House,
-  LogIn,
-  LogOut,
   Menu,
   Pencil,
   Plus,
@@ -38,10 +36,10 @@ interface TopBarProps {
 }
 
 const ICON_BTN =
-  'w-11 h-11 aspect-square flex items-center justify-center bg-transparent text-[var(--fg)] hover:opacity-60 active:opacity-40 disabled:opacity-25 cursor-pointer disabled:cursor-default select-none shrink-0';
+  'w-11 h-11 aspect-square flex items-center justify-center bg-transparent text-[var(--fg)] hover:opacity-60 active:opacity-40 disabled:opacity-25 cursor-pointer disabled:cursor-default select-none shrink-0 outline-none focus:outline-none focus-visible:outline-none';
 
 const LABEL_BTN =
-  'h-11 px-2.5 flex items-center justify-center bg-transparent text-xs sm:text-sm text-[var(--fg)] hover:opacity-60 active:opacity-40 cursor-pointer whitespace-nowrap select-none shrink-0';
+  'h-11 px-3 flex items-center justify-center bg-transparent text-xs sm:text-sm text-[var(--fg)] hover:opacity-60 active:opacity-40 cursor-pointer whitespace-nowrap select-none shrink-0 outline-none focus:outline-none focus-visible:outline-none';
 
 export function TopBar({
   viewLevel,
@@ -315,7 +313,7 @@ export function TopBar({
     );
   }
 
-  // Top Level Top Bar: NO hamburger and NO location names — Sign In/Out top-left, Eclipse + Download top-right
+  // Top Level Top Bar: NO hamburger and NO location names — text Sign In/Out top-left, Eclipse + Download top-right
   if (isTop) {
     return (
       <header
@@ -325,18 +323,27 @@ export function TopBar({
         <div className="flex items-center gap-0">
           <button
             type="button"
-            onClick={isSignedIn ? onSignOut : onSignIn}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              if (isSignedIn) onSignOut();
+              else onSignIn();
+            }}
             aria-label={isSignedIn ? 'Sign out' : 'Sign in with Google'}
-            className={ICON_BTN}
+            className={LABEL_BTN}
           >
-            {isSignedIn ? <LogOut size={18} /> : <LogIn size={18} />}
+            {isSignedIn ? 'sign out' : 'sign in'}
           </button>
         </div>
 
         <div className="flex items-center gap-0 shrink-0">
           <button
             type="button"
-            onClick={onToggleTheme}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onToggleTheme();
+            }}
             aria-label="Toggle light and dark theme"
             className={ICON_BTN}
           >
@@ -344,7 +351,11 @@ export function TopBar({
           </button>
           <button
             type="button"
-            onClick={onDownloadSelected}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onDownloadSelected();
+            }}
             disabled={selectedCount === 0}
             aria-label="Download selected collection or tag as zip"
             className={ICON_BTN}

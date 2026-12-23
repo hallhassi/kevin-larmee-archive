@@ -27,52 +27,70 @@ export function ThumbTile({
   on404,
 }: ThumbTileProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const initialMemUrl = drawingId && !pruneOn404 ? getMemoryThumbUrl(drawingId) : null;
-  const [inView, setInView] = useState(Boolean(initialMemUrl));
-  const [srcUrl, setSrcUrl] = useState<string | null>(initialMemUrl);
+  const useDirectBrowserCache = Boolean(preview500Url && !pruneOn404);
+  const initialMemUrl =
+    drawingId && !pruneOn404 && !useDirectBrowserCache ? getMemoryThumbUrl(drawingId) : null;
+
+  // Latch once a tile comes within 1600px of viewport so scrolled images stay mounted & cached by the browser
+  const [hasEnteredView, setHasEnteredView] = useState(Boolean(initialMemUrl));
+  const [fallbackSrcUrl, setFallbackSrcUrl] = useState<string | null>(initialMemUrl);
   const [failed, setFailed] = useState(false);
   const on404Ref = useRef(on404);
   on404Ref.current = on404;
 
   useEffect(() => {
+    setFailed(false);
+  }, [drawingId, preview500Url]);
+
+  useEffect(() => {
+    if (hasEnteredView) return;
     const el = containerRef.current;
     if (!el) return;
     if (typeof IntersectionObserver === 'undefined') {
-      setInView(true);
+      setHasEnteredView(true);
       return;
     }
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          setInView(entry.isIntersecting);
+          if (entry.isIntersecting) {
+            setHasEnteredView(true);
+            observer.disconnect();
+            break;
+          }
         }
       },
-      { rootMargin: '600px' },
+      { rootMargin: '1600px' },
     );
     observer.observe(el);
     return () => observer.disconnect();
-  }, [drawingId, pruneOn404]);
+  }, [hasEnteredView, drawingId, pruneOn404]);
 
+  // IndexedDB / Worker fallback ONLY for local-only drawings (no R2 URL) or Trash pruneOn404 check
   useEffect(() => {
+    if (useDirectBrowserCache) {
+      setFallbackSrcUrl(null);
+      return;
+    }
+
     let active = true;
     let ephemeralObjectUrl: string | null = null;
     const controller = new AbortController();
-    setFailed(false);
 
-    if (!drawingId || !inView) {
-      setSrcUrl(null);
+    if (!drawingId || !hasEnteredView) {
+      setFallbackSrcUrl(null);
       return;
     }
 
     if (!pruneOn404) {
       const memUrl = getMemoryThumbUrl(drawingId);
       if (memUrl) {
-        setSrcUrl(memUrl);
+        setFallbackSrcUrl(memUrl);
         return;
       }
     }
 
-    setSrcUrl(null);
+    setFallbackSrcUrl(null);
 
     const load = async () => {
       try {
@@ -81,18 +99,18 @@ export function ThumbTile({
           if (!active) return;
           if (thumb?.blob) {
             ephemeralObjectUrl = URL.createObjectURL(thumb.blob);
-            setSrcUrl(ephemeralObjectUrl);
+            setFallbackSrcUrl(ephemeralObjectUrl);
             return;
           }
           const prev = await getPreview500Blob(drawingId);
           if (!active) return;
           if (prev?.blob) {
             ephemeralObjectUrl = URL.createObjectURL(prev.blob);
-            setSrcUrl(ephemeralObjectUrl);
+            setFallbackSrcUrl(ephemeralObjectUrl);
             return;
           }
           if (preview500Url) {
-            setSrcUrl(preview500Url);
+            setFallbackSrcUrl(preview500Url);
             return;
           }
           on404Ref.current?.();
@@ -103,9 +121,7 @@ export function ThumbTile({
         if (!active) return;
         if (blob) {
           const cachedUrl = cacheMemoryThumbBlob(drawingId, blob);
-          setSrcUrl(cachedUrl);
-        } else if (preview500Url && !controller.signal.aborted) {
-          setSrcUrl(preview500Url);
+          setFallbackSrcUrl(cachedUrl);
         } else if (!controller.signal.aborted) {
           setFailed(true);
         }
@@ -115,11 +131,7 @@ export function ThumbTile({
           on404Ref.current?.();
           return;
         }
-        if (preview500Url) {
-          setSrcUrl(preview500Url);
-        } else {
-          setFailed(true);
-        }
+        setFailed(true);
       }
     };
 
@@ -132,7 +144,13 @@ export function ThumbTile({
         URL.revokeObjectURL(ephemeralObjectUrl);
       }
     };
-  }, [drawingId, preview500Url, pruneOn404, inView]);
+  }, [useDirectBrowserCache, drawingId, preview500Url, pruneOn404, hasEnteredView]);
+
+  const effectiveSrc = useDirectBrowserCache
+    ? hasEnteredView
+      ? preview500Url
+      : null
+    : fallbackSrcUrl;
 
   if (!drawingId || failed) {
     return (
@@ -145,7 +163,7 @@ export function ThumbTile({
     );
   }
 
-  if (!inView || !srcUrl) {
+  if (!hasEnteredView || !effectiveSrc) {
     return (
       <div
         ref={containerRef}
@@ -161,9 +179,8 @@ export function ThumbTile({
       className={`overflow-hidden flex items-center justify-center bg-[var(--surface)] ${className}`}
     >
       <img
-        src={srcUrl}
+        src={effectiveSrc}
         alt={alt}
-        loading="lazy"
         decoding="async"
         draggable={false}
         referrerPolicy="no-referrer"

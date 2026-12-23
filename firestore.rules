@@ -251,10 +251,9 @@ service cloud.firestore {
     }
 
     match /archiveMeta/{ownerId} {
-      allow get: if isValidId(ownerId)
-        && (isOwner() || existing().r2PublicBaseUrl is string);
+      allow get: if isValidId(ownerId);
 
-      allow list: if isOwner() || existing().r2PublicBaseUrl is string;
+      allow list: if isOwner() || request.query.limit <= 5;
 
       allow create: if isOwner()
         && isValidId(ownerId)

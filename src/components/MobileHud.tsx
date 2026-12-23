@@ -42,17 +42,14 @@ interface MobileHudProps {
 }
 
 const SQ_BTN =
-  'w-11 h-11 aspect-square flex items-center justify-center bg-[var(--bg)]/92 border border-[var(--fg)] text-[var(--fg)] active:bg-[var(--fg)] active:text-[var(--bg)] cursor-pointer select-none';
+  'w-11 h-11 aspect-square flex items-center justify-center bg-[var(--bg)]/92 border border-[var(--fg)] text-[var(--fg)] active:bg-[var(--fg)] active:text-[var(--bg)] cursor-pointer select-none outline-none focus:outline-none focus-visible:outline-none';
 
 /**
  * Flush, zero-gap Mobile Keyboard HUD (all action keys activated by the bottom-left Keyboard button):
- * - Bottom View: hidden completely.
- * - Top-left in Top Bar (Middle View, when previous view exists): View (ArrowLeftRight)
- * - Top-right below Download: Tag (Middle View) -> Undo (under Tag) -> Redo (below Undo)
- * - Bottom-left: Keyboard toggle (transparent/borderless when inactive; active solid when open),
- *   with Minus directly above it when open.
- * - Bottom row (when open): [Keyboard][Select All (left of ctrl)][ctrl][shift],
- *   with [Paste][Copy][Cut] flush on the right above shift/ctrl.
+ * - Top/Middle Views: View (top-left), Tag/Undo/Redo (top-right below Download),
+ *   Minus above Keyboard, [Paste][Copy][Cut], and [Keyboard][Select All][ctrl][shift].
+ * - Bottom View: Keyboard in bottom-left corner; when active, shows Tag/Undo/Redo below Download
+ *   and Minus/Copy above Keyboard while leaving bottom-right clear for the next-image arrow.
  */
 export function MobileHud({
   viewLevel,
@@ -82,28 +79,27 @@ export function MobileHud({
   onToggleCtrl,
   onToggleShift,
 }: MobileHudProps) {
-  if (viewLevel === 'bottom') {
-    return null;
-  }
+  const isBottom = viewLevel === 'bottom';
 
   const showViewKey = keyboardOpen && viewLevel === 'middle' && hasPrevMiddleView;
-  const showTagKey = keyboardOpen && canEdit && viewLevel === 'middle';
+  const showTagKey = keyboardOpen && canEdit && (viewLevel === 'middle' || isBottom);
   const showUndoKey = keyboardOpen && canUndo;
   const showRedoKey = keyboardOpen && canRedo;
   const hasTopRightStack = showTagKey || showUndoKey || showRedoKey;
-  const hasClipboardRow = canPaste || canCopy || canCut;
+  const hasClipboardRow = !isBottom && (canPaste || canCopy || canCut);
 
   return (
     <>
-      {/* Top-left IN top bar (Middle View): View toggle key styled like other mobile keys */}
+      {/* Top-left below Home button (Middle View): View toggle key styled like other mobile keys */}
       {showViewKey && (
-        <div className="fixed top-0 left-0 z-40 md:hidden">
+        <div className="fixed top-11 left-0 z-40 md:hidden">
           <div
             role="button"
             tabIndex={0}
             aria-label="Toggle previous view"
+            onMouseDown={(e) => e.preventDefault()}
             onClick={onToggleLastView}
-            className={`${SQ_BTN} border-t-0 border-l-0`}
+            className={`${SQ_BTN} border-l-0`}
           >
             <ArrowLeftRight size={18} />
           </div>
@@ -155,13 +151,26 @@ export function MobileHud({
       <div className="fixed inset-x-0 bottom-0 z-30 md:hidden pointer-events-none flex flex-col gap-0">
         {keyboardOpen && (
           <div className="flex items-end justify-between gap-0">
-            {/* Left vertical column above Keyboard toggle: Minus (delete/remove) */}
+            {/* Left vertical column above Keyboard toggle: Copy (Bottom View) + Minus (delete/remove) */}
             <div className="flex flex-col items-start gap-0">
+              {isBottom && canCopy && (
+                <div
+                  role="button"
+                  tabIndex={0}
+                  aria-label="Copy"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={onCopy}
+                  className={`pointer-events-auto ${SQ_BTN} border-l-0 -mb-px`}
+                >
+                  <Clipboard size={18} />
+                </div>
+              )}
               {canDelete && (
                 <div
                   role="button"
                   tabIndex={0}
                   aria-label="Delete or remove"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={onDelete}
                   className={`pointer-events-auto ${SQ_BTN} border-l-0 -mb-px`}
                 >
@@ -170,7 +179,7 @@ export function MobileHud({
               )}
             </div>
 
-            {/* Right clipboard block: [Paste][Copy][Cut] */}
+            {/* Right clipboard block (Top/Middle Views): [Paste][Copy][Cut] */}
             <div className="flex flex-col items-end gap-0">
               {hasClipboardRow && (
                 <div className="flex items-center gap-0">
@@ -179,6 +188,7 @@ export function MobileHud({
                       role="button"
                       tabIndex={0}
                       aria-label="Paste"
+                      onMouseDown={(e) => e.preventDefault()}
                       onClick={onPaste}
                       className={`pointer-events-auto ${SQ_BTN} ${
                         canCopy || canCut ? '-mr-px' : 'border-r-0'
@@ -192,6 +202,7 @@ export function MobileHud({
                       role="button"
                       tabIndex={0}
                       aria-label="Copy"
+                      onMouseDown={(e) => e.preventDefault()}
                       onClick={onCopy}
                       className={`pointer-events-auto ${SQ_BTN} ${
                         canCut ? '-mr-px' : 'border-r-0'
@@ -205,6 +216,7 @@ export function MobileHud({
                       role="button"
                       tabIndex={0}
                       aria-label="Cut"
+                      onMouseDown={(e) => e.preventDefault()}
                       onClick={onCut}
                       className={`pointer-events-auto ${SQ_BTN} border-r-0 -mb-px`}
                     >
@@ -217,15 +229,16 @@ export function MobileHud({
           </div>
         )}
 
-        {/* Bottom row: Keyboard toggle (+ Select All to left of ctrl + ctrl + shift when open) */}
+        {/* Bottom row: Keyboard toggle (+ Select All to left of ctrl + ctrl + shift in Top/Middle views when open) */}
         <div className="flex items-center gap-0 w-full">
           <div
             role="button"
             tabIndex={0}
             aria-label="Toggle mobile keyboard"
             aria-pressed={keyboardOpen}
+            onMouseDown={(e) => e.preventDefault()}
             onClick={onToggleKeyboard}
-            className={`pointer-events-auto shrink-0 w-11 h-11 aspect-square flex items-center justify-center cursor-pointer select-none ${
+            className={`pointer-events-auto shrink-0 w-11 h-11 aspect-square flex items-center justify-center cursor-pointer select-none outline-none focus:outline-none focus-visible:outline-none ${
               keyboardOpen
                 ? 'bg-[var(--fg)] text-[var(--bg)] border border-[var(--fg)] border-l-0 border-b-0 -mr-px'
                 : 'bg-transparent text-[var(--fg)]'
@@ -234,13 +247,14 @@ export function MobileHud({
             <Keyboard size={18} />
           </div>
 
-          {keyboardOpen && (
+          {keyboardOpen && !isBottom && (
             <div className="flex-1 flex items-center gap-0">
               {canSelectAll && (
                 <div
                   role="button"
                   tabIndex={0}
                   aria-label="Select all"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={onSelectAll}
                   className={`pointer-events-auto shrink-0 ${SQ_BTN} border-b-0 -mr-px`}
                 >
@@ -251,8 +265,9 @@ export function MobileHud({
                 role="button"
                 tabIndex={0}
                 aria-label="Toggle Ctrl selection mode"
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={onToggleCtrl}
-                className={`pointer-events-auto flex-[2] h-11 flex items-center justify-center border border-[var(--fg)] border-b-0 -mr-px text-xs font-mono cursor-pointer select-none ${
+                className={`pointer-events-auto flex-[2] h-11 flex items-center justify-center border border-[var(--fg)] border-b-0 -mr-px text-xs font-mono cursor-pointer select-none outline-none focus:outline-none focus-visible:outline-none ${
                   ctrlArmed
                     ? 'bg-[var(--fg)] text-[var(--bg)]'
                     : 'bg-[var(--bg)]/92 text-[var(--fg)]'
@@ -264,8 +279,9 @@ export function MobileHud({
                 role="button"
                 tabIndex={0}
                 aria-label="Toggle Shift selection mode"
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={onToggleShift}
-                className={`pointer-events-auto flex-[3] h-11 flex items-center justify-center border border-[var(--fg)] border-b-0 border-r-0 text-xs font-mono cursor-pointer select-none ${
+                className={`pointer-events-auto flex-[3] h-11 flex items-center justify-center border border-[var(--fg)] border-b-0 border-r-0 text-xs font-mono cursor-pointer select-none outline-none focus:outline-none focus-visible:outline-none ${
                   shiftArmed
                     ? 'bg-[var(--fg)] text-[var(--bg)]'
                     : 'bg-[var(--bg)]/92 text-[var(--fg)]'

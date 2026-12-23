@@ -67,7 +67,7 @@ export function runImageWorker(
 }
 
 // Strict concurrency limiters so opening a page of large drawings never spikes RAM or freezes the tab
-const MAX_CONCURRENT_FETCH = 3;
+const MAX_CONCURRENT_FETCH = 8;
 const MAX_CONCURRENT_DECODE = 1;
 
 class AsyncSemaphore {
@@ -176,8 +176,8 @@ class ObjectUrlLru {
   }
 }
 
-const thumbUrlLru = new ObjectUrlLru(300);
-const preview500UrlLru = new ObjectUrlLru(20);
+const thumbUrlLru = new ObjectUrlLru(2000);
+const preview500UrlLru = new ObjectUrlLru(60);
 
 export function getMemoryThumbUrl(drawingId: string): string | null {
   return thumbUrlLru.get(drawingId);
@@ -198,6 +198,18 @@ export function cacheMemoryPreview500Blob(drawingId: string, blob: Blob): string
 // Deduped in-flight fetches so scrolling rapidly doesn't fetch the same thumb twice
 const inFlightThumbs = new Map<string, Promise<Blob | null>>();
 const inFlightPreviews = new Map<string, Promise<Blob | null>>();
+
+// If a remote image origin blocks CORS fetch() from the current app origin, stop firing
+// doomed CORS fetches and let <img> tags load the URL directly without CORS errors.
+const corsBlockedOrigins = new Set<string>();
+
+function getOriginKey(url: string): string | null {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Resolves a 300w thumbnail blob for a drawing:
@@ -229,6 +241,10 @@ export async function resolveThumbnailBlob(
   const task = (async (): Promise<Blob | null> => {
     try {
       if (!thumbUrl) return cachedThumb?.blob ?? null;
+      const originKey = getOriginKey(thumbUrl);
+      if (originKey && corsBlockedOrigins.has(originKey)) {
+        return cachedThumb?.blob ?? null;
+      }
 
       let remoteBlob: Blob;
       const releaseFetch = await fetchSemaphore.acquire(signal);
@@ -245,6 +261,12 @@ export async function resolveThumbnailBlob(
           return cachedThumb?.blob ?? null;
         }
         remoteBlob = await res.blob();
+      } catch (fetchErr) {
+        if (fetchErr instanceof TypeError && originKey) {
+          corsBlockedOrigins.add(originKey);
+          return cachedThumb?.blob ?? null;
+        }
+        throw fetchErr;
       } finally {
         releaseFetch();
       }
@@ -334,11 +356,23 @@ export async function resolvePreview500Blob(
 
   const task = (async (): Promise<Blob | null> => {
     try {
-      const res = await fetch(previewUrl, {
-        mode: 'cors',
-        credentials: 'omit',
-        signal,
-      });
+      const originKey = getOriginKey(previewUrl);
+      if (originKey && corsBlockedOrigins.has(originKey)) {
+        return cachedPreview?.blob ?? null;
+      }
+      let res: Response;
+      try {
+        res = await fetch(previewUrl, {
+          mode: 'cors',
+          credentials: 'omit',
+          signal,
+        });
+      } catch (fetchErr) {
+        if (fetchErr instanceof TypeError && originKey) {
+          corsBlockedOrigins.add(originKey);
+        }
+        return cachedPreview?.blob ?? null;
+      }
       if (!res.ok) return cachedPreview?.blob ?? null;
       const remoteBlob = await res.blob();
       if (signal?.aborted) return null;

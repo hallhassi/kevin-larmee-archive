@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { ArrowRight, Download, X } from 'lucide-react';
 import { getLocalOriginalBlob } from '../lib/idbCache';
 import { getOriginalR2Url, getPreview500Url } from '../lib/r2Urls';
 import {
@@ -17,10 +18,14 @@ interface BottomViewProps {
   meta: ArchiveMeta | null;
   isOversize?: boolean;
   canEdit?: boolean;
-  header?: React.ReactNode;
   onNavigate: (delta: -1 | 1) => void;
+  onClose: () => void;
+  onDownload: () => void;
   onRemoveTag: (drawingId: string, tagId: string) => void;
 }
+
+const MOBILE_CORNER_BTN =
+  'w-11 h-11 aspect-square flex items-center justify-center bg-transparent text-[var(--fg)] hover:opacity-60 active:opacity-40 disabled:opacity-25 cursor-pointer disabled:cursor-default select-none outline-none focus:outline-none focus-visible:outline-none';
 
 export function BottomView({
   drawing,
@@ -30,13 +35,15 @@ export function BottomView({
   meta,
   isOversize = false,
   canEdit = false,
-  header,
   onNavigate,
+  onClose,
+  onDownload,
   onRemoveTag,
 }: BottomViewProps) {
-  const [previewSrc, setPreviewSrc] = useState<string | null>(() =>
-    drawing && !isOversize ? getMemoryPreview500Url(drawing.id) : null,
-  );
+  const [previewSrc, setPreviewSrc] = useState<string | null>(() => {
+    if (!drawing || isOversize) return null;
+    return getPreview500Url(drawing, meta) || getMemoryPreview500Url(drawing.id);
+  });
   const [originalHref, setOriginalHref] = useState<string | null>(() =>
     drawing ? getOriginalR2Url(drawing, meta) : null,
   );
@@ -50,7 +57,8 @@ export function BottomView({
     }
   }, [drawing?.id]);
 
-  // Load 1280px preview from memory LRU -> IndexedDB -> Worker-cached fetch (never showing 150px thumb first)
+  // Prefer direct remote URL so the browser HTTP/image cache serves and streams it natively;
+  // fall back to IndexedDB only for local-only drawings not yet uploaded to R2.
   useEffect(() => {
     let active = true;
     let origObjectUrl: string | null = null;
@@ -64,29 +72,28 @@ export function BottomView({
 
     const r2Preview = getPreview500Url(drawing, meta);
     const r2Original = getOriginalR2Url(drawing, meta);
-    if (r2Original) {
-      setOriginalHref(r2Original);
-    } else {
-      setOriginalHref(null);
-    }
+    setOriginalHref(r2Original || null);
 
     if (isOversize) {
       setPreviewSrc(null);
       return;
     }
 
+    if (r2Preview) {
+      setPreviewSrc(r2Preview);
+      return;
+    }
+
     const memPreview = getMemoryPreview500Url(drawing.id);
     setPreviewSrc(memPreview);
 
-    const load = async () => {
+    const loadLocal = async () => {
       if (!memPreview) {
-        const blob = await resolvePreview500Blob(drawing.id, r2Preview, controller.signal);
+        const blob = await resolvePreview500Blob(drawing.id, null, controller.signal);
         if (!active || controller.signal.aborted) return;
         if (blob) {
           const url = cacheMemoryPreview500Blob(drawing.id, blob);
           setPreviewSrc(url);
-        } else if (r2Preview) {
-          setPreviewSrc(r2Preview);
         }
       }
 
@@ -100,7 +107,7 @@ export function BottomView({
       }
     };
 
-    void load();
+    void loadLocal();
 
     return () => {
       active = false;
@@ -152,6 +159,47 @@ export function BottomView({
       onTouchEnd={handleTouchEnd}
       className="flex-1 overflow-y-auto bg-[var(--bg)] text-[var(--fg)]"
     >
+      {/* Mobile Bottom View corner controls: X (top-left), Download (top-right), Right Arrow (bottom-right); Keyboard (bottom-left) is rendered by MobileHud */}
+      <button
+        type="button"
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={(e) => {
+          e.currentTarget.blur();
+          onClose();
+        }}
+        aria-label="Back to grid"
+        className={`fixed top-0 left-0 z-30 md:hidden ${MOBILE_CORNER_BTN}`}
+      >
+        <X size={18} />
+      </button>
+
+      <button
+        type="button"
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={(e) => {
+          e.currentTarget.blur();
+          onDownload();
+        }}
+        aria-label="Download image"
+        className={`fixed top-0 right-0 z-30 md:hidden ${MOBILE_CORNER_BTN}`}
+      >
+        <Download size={18} />
+      </button>
+
+      <button
+        type="button"
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={(e) => {
+          e.currentTarget.blur();
+          onNavigate(1);
+        }}
+        disabled={index >= total - 1}
+        aria-label="Next image"
+        className={`fixed bottom-0 right-0 z-30 md:hidden ${MOBILE_CORNER_BTN}`}
+      >
+        <ArrowRight size={18} />
+      </button>
+
       {/* Full-viewport centered image stage (exact 100vh with floating controls; zero loading placeholder) */}
       <div className="min-h-screen w-full flex items-center justify-center p-6">
         {isOversize ? (

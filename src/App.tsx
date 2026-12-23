@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { Download, House } from 'lucide-react';
 import { auth, googleProvider } from './lib/firebase';
 import {
   checkIsApprovedUser,
@@ -669,7 +670,9 @@ export default function App() {
   // Move current index & scroll target into viewport center
   const navigateMiddleTo = useCallback(
     (targetIdx: number, extendShift: boolean, toggleCtrl: boolean) => {
-      const minIdx = -1;
+      const canPrependHere =
+        viewLevel === 'middle' && !isLockedOriginal && activeCategory.kind !== 'trash';
+      const minIdx = canPrependHere ? -1 : middleItems.length > 0 ? 0 : -1;
       const maxIdx = Math.max(-1, middleItems.length - 1);
       const clamped = Math.max(minIdx, Math.min(maxIdx, targetIdx));
 
@@ -701,7 +704,7 @@ export default function App() {
           }
         }
       } else if (!extendShift && !toggleCtrl) {
-        // Discrete deselection/prepending zone above first item
+        // Discrete deselection/prepending zone above first item (unlocked Middle View collections/tags only)
         setMiddleSelectedKeys(new Set());
         setShiftAnchorIndex(null);
       }
@@ -710,7 +713,7 @@ export default function App() {
         middleScrollToIndexRef.current(clamped);
       });
     },
-    [middleItems, middleCurrentIndex, shiftAnchorIndex],
+    [viewLevel, isLockedOriginal, activeCategory.kind, middleItems, middleCurrentIndex, shiftAnchorIndex],
   );
 
   // Scroll-driven current update in Grid View (no programmatic scroll)
@@ -2011,61 +2014,74 @@ export default function App() {
       const ctrl = e.ctrlKey || e.metaKey;
       const shift = e.shiftKey;
 
-      // Undo / Redo (editors only)
-      if (canEdit && ctrl && lower === 'z') {
+      // Never intercept Alt+* browser/OS shortcuts
+      if (e.altKey) return;
+
+      // Undo (Ctrl+Z) / Redo (Ctrl+Shift+Z) — editors only
+      if (canEdit && ctrl && !shift && lower === 'z') {
         e.preventDefault();
-        if (shift) void handleRedo();
-        else void handleUndo();
+        void handleUndo();
+        return;
+      }
+      if (canEdit && ctrl && shift && lower === 'z') {
+        e.preventDefault();
+        void handleRedo();
         return;
       }
 
-      // Select All (Ctrl+A)
-      if (ctrl && lower === 'a') {
+      // Select All (Ctrl+A only, not Ctrl+Shift+A)
+      if (ctrl && !shift && lower === 'a') {
         e.preventDefault();
         handleSelectAll();
         return;
       }
 
-      // Standard Ctrl+C / X / V (editors only)
-      if (canEdit && ctrl && lower === 'c') {
+      // Standard Ctrl+C / X / V only (never block Ctrl+Shift+C DevTools inspector, etc.)
+      if (canEdit && ctrl && !shift && lower === 'c') {
         e.preventDefault();
         handleCopy();
         return;
       }
-      if (canEdit && ctrl && lower === 'x') {
+      if (canEdit && ctrl && !shift && lower === 'x') {
         e.preventDefault();
         void handleCut();
         return;
       }
-      if (canEdit && ctrl && lower === 'v') {
+      if (canEdit && ctrl && !shift && lower === 'v') {
         e.preventDefault();
         void handlePaste();
         return;
       }
 
       // Delete / Backspace (editors only; Ctrl+Delete photo trashing is owner-only inside handleDelete)
-      if (canEdit && (key === 'Delete' || key === 'Backspace')) {
+      if (canEdit && !shift && (key === 'Delete' || key === 'Backspace')) {
         e.preventDefault();
         void handleDelete(ctrl);
         return;
       }
 
-      // Escape
-      if (key === 'Escape') {
+      // Escape (plain only)
+      if (!ctrl && !shift && key === 'Escape') {
         e.preventDefault();
+        if (document.activeElement instanceof HTMLButtonElement) {
+          document.activeElement.blur();
+        }
         handleEscape();
         return;
       }
 
-      // Enter
-      if (key === 'Enter') {
+      // Enter (plain only)
+      if (!ctrl && !shift && key === 'Enter') {
         e.preventDefault();
+        if (document.activeElement instanceof HTMLButtonElement) {
+          document.activeElement.blur();
+        }
         handleEnter();
         return;
       }
 
       // Overlaid Tagging Mode ('t' / Shift+T in Middle & Bottom views, editors only)
-      if (canEdit && lower === 't' && !ctrl && (viewLevel === 'middle' || viewLevel === 'bottom')) {
+      if (canEdit && !ctrl && lower === 't' && (viewLevel === 'middle' || viewLevel === 'bottom')) {
         e.preventDefault();
         if (!taggingOpen) {
           setTaggingOpen(true);
@@ -2075,22 +2091,22 @@ export default function App() {
         return;
       }
 
-      // 'v' toggle previous Middle View
-      if (lower === 'v' && !ctrl && viewLevel === 'middle') {
+      // 'v' toggle previous Middle View (plain only)
+      if (!ctrl && !shift && lower === 'v' && viewLevel === 'middle') {
         e.preventDefault();
         handleToggleLastMiddleView();
         return;
       }
 
-      // 'n' create new collection/tag (editors only)
-      if (canEdit && lower === 'n' && !ctrl && (viewLevel === 'top' || viewLevel === 'middle')) {
+      // 'n' create new collection/tag (plain only, editors only)
+      if (canEdit && !ctrl && !shift && lower === 'n' && (viewLevel === 'top' || viewLevel === 'middle')) {
         e.preventDefault();
         openCreateModal('collection');
         return;
       }
 
-      // 'r' rename current/selected unlocked collection or tag (editors only)
-      if (canEdit && lower === 'r' && !ctrl && !taggingOpen) {
+      // 'r' rename current/selected unlocked collection or tag (plain only, editors only)
+      if (canEdit && !ctrl && !shift && lower === 'r' && !taggingOpen) {
         if (viewLevel === 'top') {
           const cur = middleItems[middleCurrentIndex];
           if (cur && cur.itemType === 'collection' && cur.collection && !cur.collection.locked) {
@@ -2117,28 +2133,29 @@ export default function App() {
         }
       }
 
-      // Vim-style clipboard shortcuts (editors only)
-      if (canEdit && lower === 'y' && !ctrl) {
+      // Vim-style clipboard shortcuts (plain only, editors only)
+      if (canEdit && !ctrl && !shift && lower === 'y') {
         e.preventDefault();
         handleCopy();
         return;
       }
-      if (canEdit && lower === 'd' && !ctrl) {
+      if (canEdit && !ctrl && !shift && lower === 'd') {
         e.preventDefault();
         void handleCut();
         return;
       }
-      if (canEdit && lower === 'p' && !ctrl) {
+      if (canEdit && !ctrl && !shift && lower === 'p') {
         e.preventDefault();
         void handlePaste();
         return;
       }
 
-      // Discrete 'l' shortcut: add current/selected drawing(s) to 'liked' collection (editors only)
+      // Discrete 'l' shortcut: add current/selected drawing(s) to 'liked' collection (plain only, editors only)
       if (
         canEdit &&
-        lower === 'l' &&
         !ctrl &&
+        !shift &&
+        lower === 'l' &&
         !taggingOpen &&
         (viewLevel === 'middle' || viewLevel === 'bottom')
       ) {
@@ -2147,7 +2164,9 @@ export default function App() {
         return;
       }
 
-      // Directional navigation
+      // Directional navigation (never intercept Ctrl+Shift+* browser shortcuts like Ctrl+Shift+I DevTools)
+      if (ctrl && shift) return;
+
       const isNavKey =
         lower === 'u' ||
         lower === 'i' ||
@@ -2159,9 +2178,10 @@ export default function App() {
         key === 'ArrowDown';
 
       if (!isNavKey) return;
-      e.preventDefault();
 
       if (taggingOpen) {
+        if (ctrl || shift) return;
+        e.preventDefault();
         const delta =
           lower === 'u' || lower === 'j' || key === 'ArrowUp' || key === 'ArrowLeft' ? -1 : 1;
         setActiveTagIndex((idx) => idx + delta);
@@ -2169,6 +2189,7 @@ export default function App() {
       }
 
       if (viewLevel === 'top' || viewLevel === 'middle') {
+        e.preventDefault();
         const useShift = shift || mobileShiftArmed;
         const useCtrl = ctrl || mobileCtrlArmed;
 
@@ -2199,6 +2220,8 @@ export default function App() {
       }
 
       if (viewLevel === 'bottom') {
+        if (ctrl || shift) return;
+        e.preventDefault();
         if (lower === 'u' || lower === 'j' || key === 'ArrowLeft' || key === 'ArrowUp') {
           navigateBottom(-1);
         } else {
@@ -2349,8 +2372,39 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[var(--bg)] text-[var(--fg)] overflow-hidden">
-      {/* Top & Middle View Top Bar (transparent, non-fixed, hover dropdowns, flush left/right sets) */}
-      {viewLevel !== 'bottom' && topBarNode}
+      {/* Top View Top Bar only */}
+      {viewLevel === 'top' && topBarNode}
+
+      {/* Middle View: no top bar, keep top-left Home icon and top-right Download icon */}
+      {viewLevel === 'middle' && (
+        <>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              goTop();
+            }}
+            aria-label="Go to top view"
+            className="fixed top-0 left-0 z-30 w-11 h-11 aspect-square flex items-center justify-center bg-transparent text-[var(--fg)] hover:opacity-60 active:opacity-40 cursor-pointer select-none outline-none focus:outline-none focus-visible:outline-none"
+          >
+            <House size={18} />
+          </button>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              void handleDownloadSelected();
+            }}
+            disabled={selectedDownloadCount === 0}
+            aria-label="Download selected images"
+            className="fixed top-0 right-0 z-30 w-11 h-11 aspect-square flex items-center justify-center bg-transparent text-[var(--fg)] hover:opacity-60 active:opacity-40 disabled:opacity-25 cursor-pointer disabled:cursor-default select-none outline-none focus:outline-none focus-visible:outline-none"
+          >
+            <Download size={18} />
+          </button>
+        </>
+      )}
 
       {viewLevel === 'top' || viewLevel === 'middle' ? (
         <MiddleView
@@ -2370,7 +2424,6 @@ export default function App() {
           renameTarget={renameTarget}
           onScrollCurrentIndex={handleMiddleScrollCurrent}
           onClickItem={handleMiddleClickItem}
-          onDoubleClickItem={(idx) => enterBottomAtIndex(idx)}
           onLongHoldItem={(idx) => enterBottomAtIndex(idx)}
           onClearSelection={handleClearSelection}
           onEmptyTrash={isOwner ? () => void handleEmptyTrash() : undefined}
@@ -2402,8 +2455,9 @@ export default function App() {
           meta={meta}
           canEdit={canEdit}
           isOversize={Boolean(currentBottomDrawing && isOversizeDrawing(currentBottomDrawing))}
-          header={topBarNode}
           onNavigate={navigateBottom}
+          onClose={handleEscape}
+          onDownload={() => void handleDownloadSelected()}
           onRemoveTag={(drawingId, tagId) => void applyTagToggle(tagId, true, drawingId)}
         />
       )}
