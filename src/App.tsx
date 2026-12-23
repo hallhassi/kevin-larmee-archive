@@ -54,10 +54,196 @@ import type {
 } from './types/archive';
 
 const SYNTHETIC_ORIGINAL_ID = '__original__';
+const NAV_STORAGE_KEY = 'archive_nav_state_v1';
+
+interface NavSnapshot {
+  viewLevel: ViewLevel;
+  category: CategoryRef;
+  index: number;
+  itemKey: string | null;
+}
 
 function isSameCategory(a: CategoryRef | null, b: CategoryRef | null): boolean {
   if (!a || !b) return false;
   return a.kind === b.kind && (a.id || '') === (b.id || '');
+}
+
+function parseNavSnapshot(raw: unknown): NavSnapshot | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const vl = obj.viewLevel;
+  if (vl !== 'top' && vl !== 'middle' && vl !== 'bottom') return null;
+  const cat = obj.category as Record<string, unknown> | undefined;
+  if (!cat || typeof cat !== 'object') return null;
+  const kind = cat.kind;
+  if (kind !== 'collection' && kind !== 'tag' && kind !== 'trash') return null;
+  const id = typeof cat.id === 'string' ? cat.id : undefined;
+  const index =
+    typeof obj.index === 'number' && Number.isFinite(obj.index) ? Math.trunc(obj.index) : 0;
+  const itemKey = typeof obj.itemKey === 'string' ? obj.itemKey : null;
+  return {
+    viewLevel: vl,
+    category: id ? { kind, id } : { kind },
+    index,
+    itemKey,
+  };
+}
+
+function readInitialNavSnapshot(): NavSnapshot | null {
+  try {
+    const fromHistory = parseNavSnapshot(window.history.state?.archiveNav);
+    if (fromHistory) return fromHistory;
+  } catch {
+    // ignore
+  }
+  try {
+    const raw = localStorage.getItem(NAV_STORAGE_KEY);
+    if (raw) return parseNavSnapshot(JSON.parse(raw));
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function writeNavToStorage(snap: NavSnapshot): void {
+  try {
+    localStorage.setItem(NAV_STORAGE_KEY, JSON.stringify(snap));
+  } catch {
+    // ignore
+  }
+}
+
+function resolveNavSnapshotAgainstData(
+  snap: NavSnapshot,
+  drawingsList: Drawing[],
+  collectionsList: ArchiveCollection[],
+  tagsList: ArchiveTag[],
+  ownerFlag: boolean,
+  canEditFlag: boolean,
+): {
+  viewLevel: ViewLevel;
+  category: CategoryRef;
+  index: number;
+  selectedKey: string | null;
+} {
+  const activeCollections = collectionsList
+    .filter((c) => !c.trashed)
+    .sort((a, b) => {
+      if (a.locked && !b.locked) return -1;
+      if (!a.locked && b.locked) return 1;
+      return b.lastViewedAt - a.lastViewedAt;
+    });
+  const activeTags = tagsList
+    .filter((t) => !t.trashed)
+    .sort((a, b) => b.lastViewedAt - a.lastViewedAt);
+
+  const buildTopKeys = (): string[] => {
+    const keys: string[] = [];
+    if (!activeCollections.some((c) => c.locked)) {
+      keys.push(`collection:${SYNTHETIC_ORIGINAL_ID}`);
+    }
+    for (const c of activeCollections) keys.push(`collection:${c.id}`);
+    if (canEditFlag) keys.push('create:collection');
+    for (const t of activeTags) keys.push(`tag:${t.id}`);
+    if (canEditFlag) keys.push('create:tag');
+    if (ownerFlag) {
+      keys.push('top:trash', 'top:tool-ingest', 'top:tool-cloudflare', 'top:tool-users');
+    }
+    return keys;
+  };
+
+  const fallbackTop = () => {
+    const topKeys = buildTopKeys();
+    const idx = topKeys.length > 0 ? 0 : -1;
+    return {
+      viewLevel: 'top' as ViewLevel,
+      category: { kind: 'collection' as const, id: SYNTHETIC_ORIGINAL_ID },
+      index: idx,
+      selectedKey: idx >= 0 ? topKeys[idx] : null,
+    };
+  };
+
+  if (snap.viewLevel === 'top') {
+    const topKeys = buildTopKeys();
+    if (topKeys.length === 0) return fallbackTop();
+    let idx = snap.itemKey ? topKeys.indexOf(snap.itemKey) : -1;
+    if (idx < 0) idx = Math.max(0, Math.min(topKeys.length - 1, snap.index));
+    return {
+      viewLevel: 'top',
+      category: snap.category,
+      index: idx,
+      selectedKey: topKeys[idx] ?? null,
+    };
+  }
+
+  const cat = snap.category;
+  let orderedKeys: string[] = [];
+  let isLockedCat = false;
+
+  if (cat.kind === 'trash') {
+    if (!ownerFlag) return fallbackTop();
+    const trashEntries = buildTrashEntries(drawingsList, collectionsList, tagsList, 0);
+    orderedKeys = trashEntries.map((e) => e.key);
+  } else if (cat.kind === 'collection') {
+    const lockedCol = collectionsList.find((c) => c.locked && !c.trashed) || null;
+    const col =
+      cat.id === SYNTHETIC_ORIGINAL_ID
+        ? lockedCol
+        : collectionsList.find((c) => c.id === cat.id) || null;
+    if (cat.id === SYNTHETIC_ORIGINAL_ID || col?.locked) {
+      isLockedCat = true;
+      orderedKeys = drawingsList
+        .filter((d) => !d.trashed)
+        .sort((a, b) => a.originalPath.localeCompare(b.originalPath, undefined, { numeric: true }))
+        .map((d) => `drawing:${d.id}`);
+    } else if (col) {
+      const byId = new Map(drawingsList.map((d) => [d.id, d]));
+      for (const id of col.drawingIds) {
+        const d = byId.get(id);
+        if (d && (!d.trashed || col.trashed)) {
+          orderedKeys.push(`drawing:${d.id}`);
+        }
+      }
+    } else {
+      return fallbackTop();
+    }
+  } else if (cat.kind === 'tag') {
+    const tag = tagsList.find((t) => t.id === cat.id) || null;
+    if (!tag) return fallbackTop();
+    orderedKeys = drawingsList
+      .filter((d) => (!d.trashed || tag.trashed) && d.tagIds.includes(tag.id))
+      .sort((a, b) => b.createdAtMs - a.createdAtMs)
+      .map((d) => `drawing:${d.id}`);
+  } else {
+    return fallbackTop();
+  }
+
+  let idx: number;
+  let selectedKey: string | null;
+
+  if (snap.viewLevel === 'middle' && snap.index === -1 && !isLockedCat && cat.kind !== 'trash') {
+    idx = -1;
+    selectedKey = null;
+  } else if (orderedKeys.length === 0) {
+    idx = -1;
+    selectedKey = null;
+  } else {
+    const found = snap.itemKey ? orderedKeys.indexOf(snap.itemKey) : -1;
+    idx = found >= 0 ? found : Math.max(0, Math.min(orderedKeys.length - 1, snap.index));
+    selectedKey = orderedKeys[idx] ?? null;
+  }
+
+  const resolvedLevel: ViewLevel =
+    snap.viewLevel === 'bottom' && (idx < 0 || !selectedKey?.startsWith('drawing:'))
+      ? 'middle'
+      : snap.viewLevel;
+
+  return {
+    viewLevel: resolvedLevel,
+    category: cat,
+    index: idx,
+    selectedKey,
+  };
 }
 
 export default function App() {
@@ -111,6 +297,10 @@ export default function App() {
   const [prevMiddleCategory, setPrevMiddleCategory] = useState<CategoryRef | null>(null);
   const hasVisitedMiddleRef = useRef(false);
   const lastPosByCategoryRef = useRef<Map<string, { index: number; key: string | null }>>(new Map());
+  const [archiveLoaded, setArchiveLoaded] = useState(false);
+  const [navRestoreNonce, setNavRestoreNonce] = useState(0);
+  const hasAppliedInitialRestoreRef = useRef(false);
+  const suppressNextHistoryPushRef = useRef(false);
 
   // Random seed for collection/tag cover tiles
   const [coverSeed] = useState<number>(() => Math.floor(Math.random() * 1_000_000));
@@ -224,7 +414,7 @@ export default function App() {
   }, [activeCategory.kind]);
 
   const loadArchive = useCallback(
-    async (ownerFlag: boolean, uid: string | null) => {
+    async (ownerFlag: boolean, uid: string | null, canEditFlag = ownerFlag) => {
       try {
         const [data, permDel] = await Promise.all([
           fetchAllArchiveData({ isOwner: ownerFlag, uid }),
@@ -237,6 +427,31 @@ export default function App() {
         setTags(data.tags);
         setMeta(data.meta);
         setPermanentlyDeleted(permDel);
+
+        if (!hasAppliedInitialRestoreRef.current) {
+          hasAppliedInitialRestoreRef.current = true;
+          const saved = readInitialNavSnapshot();
+          if (saved) {
+            const resolved = resolveNavSnapshotAgainstData(
+              saved,
+              data.drawings,
+              data.collections,
+              data.tags,
+              ownerFlag,
+              canEditFlag,
+            );
+            suppressNextHistoryPushRef.current = true;
+            setActiveCategory(resolved.category);
+            setViewLevel(resolved.viewLevel);
+            setMiddleCurrentIndex(resolved.index);
+            setMiddleSelectedKeys(
+              resolved.selectedKey ? new Set([resolved.selectedKey]) : new Set(),
+            );
+            if (resolved.viewLevel !== 'top') {
+              hasVisitedMiddleRef.current = true;
+            }
+          }
+        }
       } catch (err) {
         console.error('Archive load error:', err);
         setMeta((prev) =>
@@ -250,17 +465,19 @@ export default function App() {
           },
         );
         flashToast('Sync warning — retrying or check console');
+      } finally {
+        setArchiveLoaded(true);
       }
     },
     [flashToast],
   );
 
-  // Load archive immediately for everyone (Public, Approved, Owner) -> Top View default landing
+  // Load archive immediately for everyone (Public, Approved, Owner) and restore last position/level on reload
   useEffect(() => {
     if (authReady && roleResolved) {
-      void loadArchive(isOwner, user?.uid ?? null);
+      void loadArchive(isOwner, user?.uid ?? null, canEdit);
     }
-  }, [authReady, roleResolved, isOwner, user?.uid, loadArchive]);
+  }, [authReady, roleResolved, isOwner, canEdit, user?.uid, loadArchive]);
 
   // Derived active lists
   const originalCollection = useMemo(
@@ -519,8 +736,9 @@ export default function App() {
   // Active list for whichever grid level is open (Top uses the exact same MiddleView grid & logic)
   const middleItems = viewLevel === 'top' ? topGridItems : categoryItems;
 
-  // Keep middleCurrentIndex in bounds when list shrinks
+  // Keep middleCurrentIndex in bounds when list shrinks (only after initial archive data loads)
   useEffect(() => {
+    if (!archiveLoaded) return;
     if (middleItems.length === 0) {
       setMiddleCurrentIndex(-1);
       setMiddleSelectedKeys(new Set());
@@ -531,7 +749,7 @@ export default function App() {
       setMiddleCurrentIndex(clamped);
       setMiddleSelectedKeys(new Set([middleItems[clamped].key]));
     }
-  }, [middleItems, middleCurrentIndex]);
+  }, [archiveLoaded, middleItems, middleCurrentIndex]);
 
   // Remember the current item position for each visited Middle View category
   useEffect(() => {
@@ -798,7 +1016,8 @@ export default function App() {
               return next;
             });
           } else {
-            setMiddleSelectedKeys((prev) => (prev.size > 1 ? prev : new Set([item.key])));
+            // Plain navigation cancels multi-selection and moves cleanly to the new current item
+            setMiddleSelectedKeys(new Set([item.key]));
             setShiftAnchorIndex(null);
           }
         }
@@ -907,6 +1126,17 @@ export default function App() {
         return;
       }
 
+      if (useCtrl) {
+        // Ctrl/Cmd+Click toggles selection without moving current
+        setMiddleSelectedKeys((prev) => {
+          const next = new Set(prev);
+          if (next.has(item.key)) next.delete(item.key);
+          else next.add(item.key);
+          return next;
+        });
+        return;
+      }
+
       setMiddleCurrentIndex(idx);
 
       if (useShift) {
@@ -919,13 +1149,6 @@ export default function App() {
           if (middleItems[i]) next.add(middleItems[i].key);
         }
         setMiddleSelectedKeys(next);
-      } else if (useCtrl) {
-        setMiddleSelectedKeys((prev) => {
-          const next = new Set(prev);
-          if (next.has(item.key)) next.delete(item.key);
-          else next.add(item.key);
-          return next;
-        });
       } else {
         // Click to deselect when clicking an already-selected single item
         if (middleSelectedKeys.size === 1 && middleSelectedKeys.has(item.key)) {
@@ -1944,101 +2167,177 @@ export default function App() {
     goTop,
   ]);
 
-  // Browser Back button mirrors Escape hierarchy (without trapping Top View)
-  const escapeDepth =
-    (viewLevel === 'middle' || viewLevel === 'bottom' ? 1 : 0) +
-    (viewLevel === 'bottom' ? 1 : 0) +
-    (middleSelectedKeys.size > 1 || mobileCtrlArmed || mobileShiftArmed ? 1 : 0) +
-    (taggingOpen ? 1 : 0) +
-    (renameTarget ? 1 : 0) +
-    (showMiddleCreateModal ? 1 : 0) +
-    (ingestOpen ? 1 : 0) +
-    (cloudflareOpen ? 1 : 0) +
-    (approvedUsersOpen ? 1 : 0);
+  // Browser Back & Forward navigation + reload level/position persistence
+  const latestDataRef = useRef({ drawings, collections, tags, isOwner, canEdit });
+  latestDataRef.current = { drawings, collections, tags, isOwner, canEdit };
 
-  const handleEscapeRef = useRef(handleEscape);
-  handleEscapeRef.current = handleEscape;
-  const escapeDepthRef = useRef(escapeDepth);
-  escapeDepthRef.current = escapeDepth;
-  const pushedHistoryDepthRef = useRef(0);
-  const silentHistoryPopCountRef = useRef(0);
+  const currentNavRouteKey =
+    viewLevel === 'top'
+      ? 'top'
+      : `${viewLevel}:${activeCategory.kind}:${activeCategory.id || ''}`;
+  const currentNavItemKey =
+    middleCurrentIndex >= 0 ? middleItems[middleCurrentIndex]?.key ?? null : null;
 
-  // Clear any stale escape-depth state persisted across a hard reload
+  const lastCommittedRouteKeyRef = useRef<string>('');
+  const lastLiveSnapshotRef = useRef<NavSnapshot | null>(null);
+  const navReplaceTimerRef = useRef<number | null>(null);
+
+  // Sync view transitions to browser history (pushState) and scroll/index changes to replaceState + localStorage
   useEffect(() => {
-    try {
-      if (typeof window.history.state?.archiveEscapeDepth === 'number') {
-        window.history.replaceState(null, '', window.location.href);
-      }
-    } catch {
-      // ignore restricted history environments
+    if (!archiveLoaded) return;
+
+    const snapshot: NavSnapshot = {
+      viewLevel,
+      category: activeCategory,
+      index: middleCurrentIndex,
+      itemKey: currentNavItemKey,
+    };
+
+    const prevRouteKey = lastCommittedRouteKeyRef.current;
+    const prevLiveSnapshot = lastLiveSnapshotRef.current;
+    lastLiveSnapshotRef.current = snapshot;
+
+    if (navReplaceTimerRef.current !== null) {
+      window.clearTimeout(navReplaceTimerRef.current);
+      navReplaceTimerRef.current = null;
     }
+
+    if (suppressNextHistoryPushRef.current) {
+      suppressNextHistoryPushRef.current = false;
+      lastCommittedRouteKeyRef.current = currentNavRouteKey;
+      try {
+        window.history.replaceState({ archiveNav: snapshot }, '', window.location.href);
+      } catch {
+        // ignore restricted history environments
+      }
+      writeNavToStorage(snapshot);
+      return;
+    }
+
+    if (!prevRouteKey) {
+      lastCommittedRouteKeyRef.current = currentNavRouteKey;
+      try {
+        window.history.replaceState({ archiveNav: snapshot }, '', window.location.href);
+      } catch {
+        // ignore
+      }
+      writeNavToStorage(snapshot);
+      return;
+    }
+
+    if (prevRouteKey !== currentNavRouteKey) {
+      lastCommittedRouteKeyRef.current = currentNavRouteKey;
+      try {
+        // Lock the outgoing history entry to its exact latest item before pushing the new view
+        if (prevLiveSnapshot) {
+          window.history.replaceState({ archiveNav: prevLiveSnapshot }, '', window.location.href);
+        }
+        window.history.pushState({ archiveNav: snapshot }, '', window.location.href);
+      } catch {
+        // ignore
+      }
+      writeNavToStorage(snapshot);
+      return;
+    }
+
+    // Same route/category — debounce replaceState & localStorage while scrolling
+    navReplaceTimerRef.current = window.setTimeout(() => {
+      navReplaceTimerRef.current = null;
+      try {
+        window.history.replaceState({ archiveNav: snapshot }, '', window.location.href);
+      } catch {
+        // ignore
+      }
+      writeNavToStorage(snapshot);
+    }, 120);
+  }, [
+    archiveLoaded,
+    currentNavRouteKey,
+    viewLevel,
+    activeCategory,
+    middleCurrentIndex,
+    currentNavItemKey,
+  ]);
+
+  // Flush latest live position immediately before page reload / tab hide
+  useEffect(() => {
+    const flushNow = () => {
+      const snap = lastLiveSnapshotRef.current;
+      if (!snap) return;
+      writeNavToStorage(snap);
+      try {
+        window.history.replaceState({ archiveNav: snap }, '', window.location.href);
+      } catch {
+        // ignore
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') flushNow();
+    };
+    window.addEventListener('beforeunload', flushNow);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('beforeunload', flushNow);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, []);
 
-  // Listen for browser Back / swipe-back (`popstate`) and invoke Escape
+  // Handle Browser Back and Forward (`popstate`) by restoring the exact saved NavSnapshot
   useEffect(() => {
     const onPopState = (e: PopStateEvent) => {
-      const stateDepth =
-        typeof e.state?.archiveEscapeDepth === 'number' ? e.state.archiveEscapeDepth : 0;
+      const snap = parseNavSnapshot(e.state?.archiveNav);
+      if (!snap) return;
 
-      if (silentHistoryPopCountRef.current > 0) {
-        silentHistoryPopCountRef.current -= 1;
-        pushedHistoryDepthRef.current = stateDepth;
-        if (
-          silentHistoryPopCountRef.current === 0 &&
-          escapeDepthRef.current > pushedHistoryDepthRef.current
-        ) {
-          try {
-            while (pushedHistoryDepthRef.current < escapeDepthRef.current) {
-              pushedHistoryDepthRef.current += 1;
-              window.history.pushState(
-                { archiveEscapeDepth: pushedHistoryDepthRef.current },
-                '',
-                window.location.href,
-              );
-            }
-          } catch {
-            // ignore
-          }
-        }
-        return;
+      const {
+        drawings: latestDrawings,
+        collections: latestCols,
+        tags: latestTags,
+        isOwner: ownerFlag,
+        canEdit: canEditFlag,
+      } = latestDataRef.current;
+
+      const resolved = resolveNavSnapshotAgainstData(
+        snap,
+        latestDrawings,
+        latestCols,
+        latestTags,
+        ownerFlag,
+        canEditFlag,
+      );
+
+      suppressNextHistoryPushRef.current = true;
+      middleDesiredColXRef.current = null;
+      setTaggingOpen(false);
+      setRenameTarget(null);
+      setShowMiddleCreateModal(false);
+      setIngestOpen(false);
+      setCloudflareOpen(false);
+      setApprovedUsersOpen(false);
+      setShiftAnchorIndex(null);
+      setMobileCtrlArmed(false);
+      setMobileShiftArmed(false);
+      setActiveCategory(resolved.category);
+      setViewLevel(resolved.viewLevel);
+      setMiddleCurrentIndex(resolved.index);
+      setMiddleSelectedKeys(
+        resolved.selectedKey ? new Set([resolved.selectedKey]) : new Set(),
+      );
+      setNavRestoreNonce((n) => n + 1);
+      if (resolved.viewLevel !== 'top') {
+        hasVisitedMiddleRef.current = true;
       }
 
-      if (stateDepth < pushedHistoryDepthRef.current) {
-        pushedHistoryDepthRef.current = stateDepth;
-        handleEscapeRef.current();
-      } else {
-        pushedHistoryDepthRef.current = stateDepth;
-      }
+      writeNavToStorage({
+        viewLevel: resolved.viewLevel,
+        category: resolved.category,
+        index: resolved.index,
+        itemKey: resolved.selectedKey,
+      });
     };
 
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
-
-  // Keep browser history depth synchronized with current escape depth
-  useEffect(() => {
-    if (silentHistoryPopCountRef.current > 0) return;
-
-    try {
-      if (escapeDepth > pushedHistoryDepthRef.current) {
-        while (pushedHistoryDepthRef.current < escapeDepth) {
-          pushedHistoryDepthRef.current += 1;
-          window.history.pushState(
-            { archiveEscapeDepth: pushedHistoryDepthRef.current },
-            '',
-            window.location.href,
-          );
-        }
-      } else if (escapeDepth < pushedHistoryDepthRef.current) {
-        const delta = escapeDepth - pushedHistoryDepthRef.current;
-        pushedHistoryDepthRef.current = escapeDepth;
-        silentHistoryPopCountRef.current += 1;
-        window.history.go(delta);
-      }
-    } catch {
-      // ignore restricted history environments
-    }
-  }, [escapeDepth]);
 
   // Enter action
   const handleEnter = useCallback(() => {
@@ -2591,8 +2890,8 @@ export default function App() {
     return common;
   }, [getSelectedMiddleItems]);
 
-  // Initial auth/role check gate (Top View loads directly as the default landing page for everyone)
-  if (!authReady || !roleResolved) {
+  // Initial auth/role/archive load gate (prevents flash before restoring remembered level & position)
+  if (!authReady || !roleResolved || !archiveLoaded) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[var(--bg)] text-[var(--fg)] text-xs font-mono">
         loading…
@@ -2674,8 +2973,8 @@ export default function App() {
 
   const gridInstanceKey =
     viewLevel === 'top'
-      ? 'top'
-      : `${activeCategory.kind}:${activeCategory.id || ''}`;
+      ? `top:${navRestoreNonce}`
+      : `${activeCategory.kind}:${activeCategory.id || ''}:${navRestoreNonce}`;
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[var(--bg)] text-[var(--fg)] overflow-hidden">

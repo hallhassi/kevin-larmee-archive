@@ -72,8 +72,33 @@ interface MiddleViewProps {
   ) => void;
 }
 
-const INITIAL_VISIBLE = 200;
-const VISIBLE_CHUNK = 200;
+const TILE_W = 150;
+const TILE_H = 150;
+const TILE_GAP = 16;
+const TILE_STRIDE = TILE_W + TILE_GAP; // 166
+const DIR_HEADER_H = 28;
+const DIR_HEADER_GAP = 12; // space-y-3
+const DIR_GROUP_GAP = 24; // space-y-6
+const VIRTUAL_OVERSCAN_PX = 1600;
+const SCROLL_BUCKET_PX = 200;
+
+type VirtualHeaderRow = {
+  kind: 'header';
+  key: string;
+  label: string;
+  top: number;
+  height: number;
+};
+
+type VirtualTileRow = {
+  kind: 'tiles';
+  key: string;
+  top: number;
+  height: number;
+  indices: number[];
+};
+
+type VirtualRow = VirtualHeaderRow | VirtualTileRow;
 
 export function MiddleView({
   isTopLevel = false,
@@ -106,19 +131,136 @@ export function MiddleView({
 }: MiddleViewProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const gridRef = useRef<HTMLDivElement | null>(null);
+  const virtualContainerRef = useRef<HTMLDivElement | null>(null);
   const tileRefs = useRef<Map<number, HTMLDivElement>>(new Map());
-  const loadMoreRef = useRef<HTMLDivElement | null>(null);
   const suppressScrollUntil = useRef<number>(0);
   const mountedAtRef = useRef<number>(Date.now());
+
+  const isTrash = !isTopLevel && activeCategory.kind === 'trash';
+  const isVirtualized = !isTopLevel && !isTrash;
 
   // Only unlocked Middle View collections and tags allow scrolling slightly above row 0 to paste at index 0
   const canPrepend =
     !isTopLevel && !isLockedOriginal && activeCategory.kind !== 'trash';
 
-  // Progressive infinite scroll window (pairs with ThumbTile bidirectional IO unmounting so RAM stays flat)
-  const [visibleCount, setVisibleCount] = useState<number>(() =>
-    Math.max(INITIAL_VISIBLE, currentIndex + 80),
+  // Measured grid width & viewport height for exact full-height row virtualization
+  const [gridWidth, setGridWidth] = useState<number>(() => {
+    if (typeof window === 'undefined') return 1024;
+    const pad = window.innerWidth >= 768 ? 48 : 16;
+    return Math.min(1400, Math.max(150, window.innerWidth - pad));
+  });
+  const [viewportHeight, setViewportHeight] = useState<number>(() =>
+    typeof window === 'undefined' ? 900 : window.innerHeight,
   );
+  const [windowScrollTop, setWindowScrollTop] = useState<number>(0);
+
+  // Measure gridRef & scrollRef synchronously on mount and keep updated on resize
+  useLayoutEffect(() => {
+    const g = gridRef.current;
+    const s = scrollRef.current;
+    if (g && g.clientWidth > 0) setGridWidth(g.clientWidth);
+    if (s && s.clientHeight > 0) setViewportHeight(s.clientHeight);
+  }, []);
+
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return;
+    const g = gridRef.current;
+    const s = scrollRef.current;
+    const ro = new ResizeObserver(() => {
+      if (g && g.clientWidth > 0) {
+        setGridWidth((prev) => (Math.abs(prev - g.clientWidth) >= 2 ? g.clientWidth : prev));
+      }
+      if (s && s.clientHeight > 0) {
+        setViewportHeight((prev) => (Math.abs(prev - s.clientHeight) >= 2 ? s.clientHeight : prev));
+      }
+    });
+    if (g) ro.observe(g);
+    if (s) ro.observe(s);
+    return () => ro.disconnect();
+  }, []);
+
+  const cols = Math.max(1, Math.floor((gridWidth + TILE_GAP) / TILE_STRIDE));
+
+  // Precompute exact full-height virtual rows for Middle View (collections, original, tags)
+  const virtualLayout = useMemo(() => {
+    if (!isVirtualized || items.length === 0) {
+      return {
+        allRows: [] as VirtualRow[],
+        tileRows: [] as VirtualTileRow[],
+        itemToTileRowIdx: new Map<number, number>(),
+        totalHeight: 0,
+      };
+    }
+
+    const allRows: VirtualRow[] = [];
+    const tileRows: VirtualTileRow[] = [];
+    const itemToTileRowIdx = new Map<number, number>();
+    let y = 0;
+
+    if (isLockedOriginal) {
+      const dirGroups: Array<{ dir: string; indices: number[] }> = [];
+      for (let i = 0; i < items.length; i++) {
+        const dir = items[i].directoryPath || '/';
+        const last = dirGroups[dirGroups.length - 1];
+        if (last && last.dir === dir) {
+          last.indices.push(i);
+        } else {
+          dirGroups.push({ dir, indices: [i] });
+        }
+      }
+
+      for (let gIdx = 0; gIdx < dirGroups.length; gIdx++) {
+        const group = dirGroups[gIdx];
+        if (gIdx > 0) y += DIR_GROUP_GAP;
+        allRows.push({
+          kind: 'header',
+          key: `hdr_${gIdx}_${group.dir}`,
+          label: group.dir,
+          top: y,
+          height: DIR_HEADER_H,
+        });
+        y += DIR_HEADER_H + DIR_HEADER_GAP;
+
+        for (let start = 0; start < group.indices.length; start += cols) {
+          if (start > 0) y += TILE_GAP;
+          const chunk = group.indices.slice(start, start + cols);
+          const tileRowIdx = tileRows.length;
+          const row: VirtualTileRow = {
+            kind: 'tiles',
+            key: `t_${gIdx}_${start}`,
+            top: y,
+            height: TILE_H,
+            indices: chunk,
+          };
+          allRows.push(row);
+          tileRows.push(row);
+          for (const idx of chunk) itemToTileRowIdx.set(idx, tileRowIdx);
+          y += TILE_H;
+        }
+      }
+    } else {
+      for (let start = 0; start < items.length; start += cols) {
+        if (start > 0) y += TILE_GAP;
+        const chunk: number[] = [];
+        const end = Math.min(items.length, start + cols);
+        for (let i = start; i < end; i++) chunk.push(i);
+        const tileRowIdx = tileRows.length;
+        const row: VirtualTileRow = {
+          kind: 'tiles',
+          key: `t_${start}`,
+          top: y,
+          height: TILE_H,
+          indices: chunk,
+        };
+        allRows.push(row);
+        tileRows.push(row);
+        for (const idx of chunk) itemToTileRowIdx.set(idx, tileRowIdx);
+        y += TILE_H;
+      }
+    }
+
+    return { allRows, tileRows, itemToTileRowIdx, totalHeight: y };
+  }, [isVirtualized, items, isLockedOriginal, cols]);
 
   // Middle view create & rename popup state
   const [createKind, setCreateKind] = useState<'collection' | 'tag'>(initialCreateKind);
@@ -146,45 +288,9 @@ export function MiddleView({
 
   const drawingById = useMemo(() => new Map(allDrawings.map((d) => [d.id, d])), [allDrawings]);
 
-  // Reset visible window when switching categories or top/middle view, keeping currentIndex always mounted
   useEffect(() => {
-    setVisibleCount(Math.max(INITIAL_VISIBLE, currentIndex + 80));
     setConfirmEmpty(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isTopLevel, activeCategory.kind, activeCategory.id]);
-
-  // Ensure keyboard navigation or returning from Bottom View always has the target item rendered
-  useEffect(() => {
-    if (currentIndex + 60 > visibleCount) {
-      setVisibleCount(Math.min(items.length, currentIndex + VISIBLE_CHUNK));
-    }
-  }, [currentIndex, visibleCount, items.length]);
-
-  // Infinite scroll IntersectionObserver at bottom of rendered window
-  useEffect(() => {
-    const sentinel = loadMoreRef.current;
-    const root = scrollRef.current;
-    if (!sentinel || !root || visibleCount >= items.length) return;
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            setVisibleCount((prev) => Math.min(items.length, prev + VISIBLE_CHUNK));
-            break;
-          }
-        }
-      },
-      { root, rootMargin: '1600px' },
-    );
-    observer.observe(sentinel);
-    return () => observer.disconnect();
-  }, [visibleCount, items.length]);
-
-  const visibleItems = useMemo(
-    () => items.slice(0, visibleCount),
-    [items, visibleCount],
-  );
 
   // Sync modal kind & autofocus contenteditable when create modal opens
   useEffect(() => {
@@ -203,13 +309,49 @@ export function MiddleView({
       const container = gridRef.current;
       if (!container) return 4;
       const w = container.clientWidth;
-      return Math.max(1, Math.floor((w + 16) / 166));
+      return Math.max(1, Math.floor((w + TILE_GAP) / TILE_STRIDE));
     });
   }, [registerMeasureCols]);
 
-  // Visual DOM-aware row stepping for u/i so column alignment is strictly maintained across uneven/grouped rows
+  // Row stepping for u/i/ArrowUp/ArrowDown — O(1) on virtualized Middle View, DOM-aware on Top/Trash
   useEffect(() => {
     registerStepRow((fromIndex, delta, desiredColX) => {
+      if (isVirtualized) {
+        const { tileRows, itemToTileRowIdx } = virtualLayout;
+        if (tileRows.length === 0) return { nextIndex: fromIndex, colX: desiredColX };
+
+        if (fromIndex === -1) {
+          if (delta < 0) return { nextIndex: -1, colX: desiredColX };
+          const firstRow = tileRows[0];
+          const col =
+            desiredColX !== null
+              ? Math.max(0, Math.min(firstRow.indices.length - 1, Math.round(desiredColX)))
+              : 0;
+          return { nextIndex: firstRow.indices[col], colX: col };
+        }
+
+        const curRowIdx = itemToTileRowIdx.get(fromIndex);
+        if (curRowIdx === undefined) {
+          return { nextIndex: fromIndex + delta * cols, colX: desiredColX };
+        }
+
+        const curRow = tileRows[curRowIdx];
+        const curCol = Math.max(0, curRow.indices.indexOf(fromIndex));
+        const targetCol = desiredColX !== null ? Math.round(desiredColX) : curCol;
+        const nextRowIdx = curRowIdx + delta;
+
+        if (nextRowIdx < 0) {
+          return { nextIndex: canPrepend ? -1 : fromIndex, colX: targetCol };
+        }
+        if (nextRowIdx >= tileRows.length) {
+          return { nextIndex: fromIndex, colX: targetCol };
+        }
+
+        const targetRow = tileRows[nextRowIdx];
+        const clampedCol = Math.max(0, Math.min(targetRow.indices.length - 1, targetCol));
+        return { nextIndex: targetRow.indices[clampedCol], colX: targetCol };
+      }
+
       const rows: Array<{ midY: number; tiles: Array<{ idx: number; midX: number }> }> = [];
       const entries = Array.from(tileRefs.current.entries()).sort((a, b) => a[0] - b[0]);
 
@@ -258,9 +400,7 @@ export function MiddleView({
       }
 
       if (curRowIdx === -1 || !curTile) {
-        const container = gridRef.current;
-        const fallbackCols = container ? Math.max(1, Math.floor((container.clientWidth + 16) / 166)) : 4;
-        return { nextIndex: fromIndex + delta * fallbackCols, colX: desiredColX };
+        return { nextIndex: fromIndex + delta * cols, colX: desiredColX };
       }
 
       const targetX = desiredColX ?? curTile.midX;
@@ -271,10 +411,6 @@ export function MiddleView({
       }
 
       if (nextRowIdx >= rows.length) {
-        // Expand infinite scroll if more items exist below
-        if (visibleCount < items.length) {
-          return { nextIndex: Math.min(items.length - 1, visibleCount), colX: targetX };
-        }
         return { nextIndex: fromIndex, colX: targetX };
       }
 
@@ -284,24 +420,67 @@ export function MiddleView({
       );
       return { nextIndex: best.idx, colX: targetX };
     });
-  }, [registerStepRow, canPrepend, visibleCount, items.length]);
+  }, [registerStepRow, isVirtualized, virtualLayout, cols, canPrepend]);
 
   // Tracks the visual row currently locked for horizontal (j/k) navigation without vertical scroll
   const activeRowIndicesRef = useRef<number[] | null>(null);
+
+  const getVirtualContentOffsetTop = useCallback((): number => {
+    const container = scrollRef.current;
+    const vEl = virtualContainerRef.current;
+    if (!container || !vEl) {
+      const h = container?.clientHeight ?? viewportHeight;
+      return canPrepend ? h * 0.5 + 14 : h * 0.5 - 35;
+    }
+    const cRect = container.getBoundingClientRect();
+    const vRect = vEl.getBoundingClientRect();
+    return container.scrollTop + (vRect.top - cRect.top);
+  }, [canPrepend, viewportHeight]);
 
   const scrollToIndexInstant = useCallback(
     (globalIndex: number, mode: 'return' | 'navigate' = 'navigate') => {
       const container = scrollRef.current;
       if (!container) return;
-      const cRect = container.getBoundingClientRect();
 
       if (globalIndex === -1) {
         activeRowIndicesRef.current = null;
         suppressScrollUntil.current = Date.now() + 160;
         container.scrollTop = 0;
+        setWindowScrollTop(0);
         return;
       }
 
+      if (isVirtualized) {
+        const { tileRows, itemToTileRowIdx } = virtualLayout;
+        const rowIdx = itemToTileRowIdx.get(globalIndex);
+        if (rowIdx === undefined) return;
+        const row = tileRows[rowIdx];
+
+        if (mode === 'navigate' && activeRowIndicesRef.current?.includes(globalIndex)) {
+          return;
+        }
+
+        activeRowIndicesRef.current = row.indices;
+        suppressScrollUntil.current = Date.now() + 160;
+
+        const contentOffsetTop = getVirtualContentOffsetTop();
+        let targetTop: number;
+        if (mode === 'return') {
+          const colPos = Math.max(0, row.indices.indexOf(globalIndex));
+          const rowLen = Math.max(1, row.indices.length);
+          const targetFrac = (colPos + 0.5) / rowLen;
+          targetTop =
+            contentOffsetTop + row.top + targetFrac * row.height - container.clientHeight / 2;
+        } else {
+          targetTop = contentOffsetTop + row.top + row.height / 2 - container.clientHeight / 2;
+        }
+        const clampedTop = Math.max(0, targetTop);
+        container.scrollTop = clampedTop;
+        setWindowScrollTop(Math.floor(clampedTop / SCROLL_BUCKET_PX) * SCROLL_BUCKET_PX);
+        return;
+      }
+
+      const cRect = container.getBoundingClientRect();
       const targetEl = tileRefs.current.get(globalIndex);
       if (!targetEl) return;
 
@@ -344,31 +523,86 @@ export function MiddleView({
         container.scrollTop = Math.max(0, targetTop);
       }
     },
-    [isTopLevel],
+    [isVirtualized, virtualLayout, getVirtualContentOffsetTop],
   );
 
   // Register programmatic scroll-to-index (including -1 sentinel in Middle View)
   useEffect(() => {
     registerScrollToIndex((idx: number) => scrollToIndexInstant(idx, 'navigate'));
-  }, [registerScrollToIndex, scrollToIndexInstant, visibleItems.length]);
+  }, [registerScrollToIndex, scrollToIndexInstant]);
 
-  // Synchronously position scroll on mount to exact current item
+  // Synchronously position scroll on mount to exact current item (also re-centers once gridWidth settles on first mount)
   const initialMountIndexRef = useRef(currentIndex);
+  const hasUserScrolledRef = useRef(false);
   useLayoutEffect(() => {
-    scrollToIndexInstant(initialMountIndexRef.current, 'return');
+    if (!hasUserScrolledRef.current) {
+      scrollToIndexInstant(initialMountIndexRef.current, 'return');
+    }
   }, [scrollToIndexInstant]);
 
-  // Scroll-driven current detection
+  // Scroll-driven current detection (O(log R) binary search for virtualized Middle View)
   useEffect(() => {
     const container = scrollRef.current;
     if (!container) return;
     let rafId = 0;
 
     const handleScroll = () => {
-      if (Date.now() < suppressScrollUntil.current) return;
       if (rafId) return;
       rafId = window.requestAnimationFrame(() => {
         rafId = 0;
+
+        if (isVirtualized) {
+          const nextBucket = Math.floor(container.scrollTop / SCROLL_BUCKET_PX) * SCROLL_BUCKET_PX;
+          setWindowScrollTop((prev) => (prev === nextBucket ? prev : nextBucket));
+        }
+
+        if (Date.now() < suppressScrollUntil.current) return;
+        hasUserScrolledRef.current = true;
+
+        if (isVirtualized) {
+          const { tileRows } = virtualLayout;
+          if (tileRows.length === 0) return;
+
+          const contentOffsetTop = getVirtualContentOffsetTop();
+          const relCenterY = container.scrollTop + container.clientHeight / 2 - contentOffsetTop;
+
+          if (canPrepend && relCenterY < tileRows[0].top) {
+            activeRowIndicesRef.current = null;
+            if (currentIndex !== -1) onScrollCurrentIndex(-1);
+            return;
+          }
+
+          // Binary search for the tile row whose vertical midpoint is closest to relCenterY
+          let lo = 0;
+          let hi = tileRows.length - 1;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            const rowMidY = tileRows[mid].top + tileRows[mid].height / 2;
+            if (rowMidY < relCenterY) lo = mid + 1;
+            else hi = mid;
+          }
+          let closestRow = tileRows[lo];
+          if (lo > 0) {
+            const prevRow = tileRows[lo - 1];
+            const dCur = Math.abs(closestRow.top + closestRow.height / 2 - relCenterY);
+            const dPrev = Math.abs(prevRow.top + prevRow.height / 2 - relCenterY);
+            if (dPrev < dCur) closestRow = prevRow;
+          }
+
+          activeRowIndicesRef.current = closestRow.indices;
+          const progress = Math.min(
+            0.999,
+            Math.max(0, (relCenterY - closestRow.top) / Math.max(1, closestRow.height)),
+          );
+          const colIdx = Math.floor(progress * closestRow.indices.length);
+          const targetIndex = closestRow.indices[colIdx] ?? closestRow.indices[0];
+
+          if (targetIndex !== currentIndex) {
+            onScrollCurrentIndex(targetIndex);
+          }
+          return;
+        }
+
         const cRect = container.getBoundingClientRect();
         const centerY = cRect.top + cRect.height / 2;
 
@@ -425,7 +659,7 @@ export function MiddleView({
       container.removeEventListener('scroll', handleScroll);
       if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [canPrepend, currentIndex, onScrollCurrentIndex]);
+  }, [isVirtualized, virtualLayout, getVirtualContentOffsetTop, canPrepend, currentIndex, onScrollCurrentIndex]);
 
   const setTileEl = (globalIdx: number) => (el: HTMLDivElement | null) => {
     if (el) tileRefs.current.set(globalIdx, el);
@@ -609,8 +843,6 @@ export function MiddleView({
     );
   };
 
-  const isTrash = !isTopLevel && activeCategory.kind === 'trash';
-
   const renderedContent = useMemo(() => {
     if (isTopLevel) {
       const collectionEntries: Array<{ item: MiddleRenderItem; globalIdx: number }> = [];
@@ -618,7 +850,7 @@ export function MiddleView({
       const trashEntries: Array<{ item: MiddleRenderItem; globalIdx: number }> = [];
       const toolEntries: Array<{ item: MiddleRenderItem; globalIdx: number }> = [];
 
-      visibleItems.forEach((item, idx) => {
+      items.forEach((item, idx) => {
         if (item.itemType === 'collection' || item.itemType === 'create-collection') {
           collectionEntries.push({ item, globalIdx: idx });
         } else if (item.itemType === 'tag' || item.itemType === 'create-tag') {
@@ -689,7 +921,7 @@ export function MiddleView({
         { title: 'tags', entries: [] },
         { title: 'images', entries: [] },
       ];
-      visibleItems.forEach((item, idx) => {
+      items.forEach((item, idx) => {
         if (item.itemType === 'collection') groups[0].entries.push({ item, globalIdx: idx });
         else if (item.itemType === 'tag') groups[1].entries.push({ item, globalIdx: idx });
         else groups[2].entries.push({ item, globalIdx: idx });
@@ -756,46 +988,74 @@ export function MiddleView({
       );
     }
 
-    if (isLockedOriginal) {
-      const dirGroups: Array<{ dir: string; entries: Array<{ item: MiddleRenderItem; globalIdx: number }> }> = [];
+    // Full-height virtualized Middle View (collections, locked original, tags)
+    const topPadApprox = canPrepend ? viewportHeight * 0.5 + 14 : viewportHeight * 0.5 - 35;
+    const visStartY = windowScrollTop - topPadApprox - VIRTUAL_OVERSCAN_PX;
+    const visEndY = windowScrollTop - topPadApprox + viewportHeight + VIRTUAL_OVERSCAN_PX;
 
-      visibleItems.forEach((item, idx) => {
-        const dir = item.directoryPath || '/';
-        const last = dirGroups[dirGroups.length - 1];
-        if (last && last.dir === dir) {
-          last.entries.push({ item, globalIdx: idx });
-        } else {
-          dirGroups.push({ dir, entries: [{ item, globalIdx: idx }] });
-        }
-      });
+    const curTileRowIdx =
+      currentIndex >= 0 ? virtualLayout.itemToTileRowIdx.get(currentIndex) : undefined;
+    const curRowTop =
+      curTileRowIdx !== undefined ? virtualLayout.tileRows[curTileRowIdx]?.top ?? null : null;
+    const curStartY = curRowTop !== null ? curRowTop - 400 : Number.POSITIVE_INFINITY;
+    const curEndY = curRowTop !== null ? curRowTop + 400 : Number.NEGATIVE_INFINITY;
 
-      return (
-        <div className="space-y-6">
-          {dirGroups.map((group, gIdx) => (
-            <div key={`${group.dir}_${gIdx}`} className="space-y-3">
-              <div className="text-xs font-mono text-[var(--muted)] border-b border-[var(--border)] pb-1 break-all text-center md:text-left">
-                {group.dir}
-              </div>
-              <div className="flex flex-wrap justify-center md:justify-start gap-4">
-                {group.entries.map(({ item, globalIdx }) => renderTile(item, globalIdx))}
-              </div>
-            </div>
-          ))}
-        </div>
-      );
+    const rowsToRender: VirtualRow[] = [];
+    for (const row of virtualLayout.allRows) {
+      const rowBottom = row.top + row.height;
+      const inViewportWindow = rowBottom >= visStartY && row.top <= visEndY;
+      const inCurrentWindow = rowBottom >= curStartY && row.top <= curEndY;
+      if (inViewportWindow || inCurrentWindow) {
+        rowsToRender.push(row);
+      }
     }
 
     return (
-      <div className="flex flex-wrap justify-center md:justify-start gap-4">
-        {visibleItems.map((item, idx) => renderTile(item, idx))}
+      <div
+        ref={virtualContainerRef}
+        className="relative w-full"
+        style={{ height: `${virtualLayout.totalHeight}px` }}
+      >
+        {rowsToRender.map((row) =>
+          row.kind === 'header' ? (
+            <div
+              key={row.key}
+              style={{ transform: `translate3d(0, ${row.top}px, 0)`, height: `${row.height}px` }}
+              className="absolute inset-x-0 top-0 flex items-end text-xs font-mono text-[var(--muted)] border-b border-[var(--border)] pb-1 text-center md:text-left"
+            >
+              <span className="w-full truncate">{row.label}</span>
+            </div>
+          ) : (
+            <div
+              key={row.key}
+              style={{ transform: `translate3d(0, ${row.top}px, 0)`, height: `${row.height}px` }}
+              className="absolute inset-x-0 top-0 flex justify-center md:justify-start gap-4"
+            >
+              {row.indices.map((globalIdx) => renderTile(items[globalIdx], globalIdx))}
+            </div>
+          ),
+        )}
       </div>
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isTopLevel, visibleItems, items.length, isTrash, isLockedOriginal, currentIndex, selectedKeys, meta, coverSeed, confirmEmpty]);
+  }, [
+    isTopLevel,
+    isTrash,
+    items,
+    virtualLayout,
+    windowScrollTop,
+    viewportHeight,
+    canPrepend,
+    currentIndex,
+    selectedKeys,
+    meta,
+    coverSeed,
+    confirmEmpty,
+  ]);
 
   return (
     <div className="flex-1 flex flex-col min-h-0 bg-[var(--bg)] text-[var(--fg)]">
-      {/* Main infinite-scroll grid (above-first-item scroll buffer only in Middle View, not Top View) */}
+      {/* Main full-height grid (above-first-item scroll buffer only in Middle View, not Top View) */}
       <div
         ref={scrollRef}
         onClick={(e) => {
@@ -814,7 +1074,6 @@ export function MiddleView({
                 : 'pt-[calc(50vh-35px)]'
           }`}
         >
-
           {items.length === 0 ? (
             <div className="py-16 text-center text-sm text-[var(--muted)]">
               empty
@@ -822,9 +1081,6 @@ export function MiddleView({
           ) : (
             renderedContent
           )}
-
-          {/* Infinite scroll sentinel */}
-          {visibleCount < items.length && <div ref={loadMoreRef} className="h-8 w-full" />}
 
           {/* Permanently Deleted residual cache section at bottom of Trash */}
           {isTrash && permanentlyDeleted.length > 0 && (
