@@ -899,12 +899,13 @@ export function MiddleView({
               className="w-full min-h-[2rem] border-b border-[var(--fg)] py-1 text-base"
               onKeyDown={(e) => {
                 e.stopPropagation();
-                if (e.key === 'Enter') {
+                if (e.nativeEvent.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+                if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
                   const title = (e.currentTarget.textContent || '').trim();
                   if (title) onCommitMiddleCreate(createKind, title);
                   else onCancelMiddleCreate();
-                } else if (e.key === 'Escape') {
+                } else if (e.key === 'Escape' && !e.shiftKey) {
                   e.preventDefault();
                   onCancelMiddleCreate();
                 } else if (e.key === 'Tab') {

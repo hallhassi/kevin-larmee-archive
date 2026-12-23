@@ -109,6 +109,7 @@ export default function App() {
   });
   const [prevMiddleCategory, setPrevMiddleCategory] = useState<CategoryRef | null>(null);
   const hasVisitedMiddleRef = useRef(false);
+  const lastPosByCategoryRef = useRef<Map<string, { index: number; key: string | null }>>(new Map());
 
   // Random seed for collection/tag cover tiles
   const [coverSeed] = useState<number>(() => Math.floor(Math.random() * 1_000_000));
@@ -531,6 +532,15 @@ export default function App() {
     }
   }, [middleItems, middleCurrentIndex]);
 
+  // Remember the current item position for each visited Middle View category
+  useEffect(() => {
+    if (viewLevel === 'middle' || viewLevel === 'bottom') {
+      const catKey = `${activeCategory.kind}:${activeCategory.id || ''}`;
+      const curKey = middleCurrentIndex >= 0 ? middleItems[middleCurrentIndex]?.key ?? null : null;
+      lastPosByCategoryRef.current.set(catKey, { index: middleCurrentIndex, key: curKey });
+    }
+  }, [viewLevel, activeCategory.kind, activeCategory.id, middleCurrentIndex, middleItems]);
+
   // Return to Top Level, focusing the collection/tag/trash we just exited
   const goTop = useCallback(
     (focusCat?: CategoryRef) => {
@@ -556,10 +566,19 @@ export default function App() {
     [activeCategory, topGridItems],
   );
 
-  // Enter a category into Middle View (records previous non-top place for 'view' toggling)
+  // Enter a category into Middle View (records previous non-top place for 'v' toggling)
   const enterCategory = useCallback(
-    (cat: CategoryRef, recordHistory = true) => {
+    (cat: CategoryRef, recordHistory = true, restoreSavedPosition = false) => {
       if (cat.kind === 'trash' && !isOwner) return;
+      if (viewLevel === 'middle' || viewLevel === 'bottom') {
+        const prevCatKey = `${activeCategory.kind}:${activeCategory.id || ''}`;
+        const prevItemKey =
+          middleCurrentIndex >= 0 ? middleItems[middleCurrentIndex]?.key ?? null : null;
+        lastPosByCategoryRef.current.set(prevCatKey, {
+          index: middleCurrentIndex,
+          key: prevItemKey,
+        });
+      }
       if (recordHistory && hasVisitedMiddleRef.current && !isSameCategory(activeCategory, cat)) {
         setPrevMiddleCategory(activeCategory);
       }
@@ -582,15 +601,21 @@ export default function App() {
         }
       }
 
+      const targetKey = `${cat.kind}:${cat.id || ''}`;
+      const savedPos = restoreSavedPosition ? lastPosByCategoryRef.current.get(targetKey) : undefined;
+      const nextIndex = savedPos ? savedPos.index : 0;
+      const nextSelected =
+        savedPos && savedPos.index >= 0 && savedPos.key ? new Set([savedPos.key]) : new Set<string>();
+
       middleDesiredColXRef.current = null;
       setActiveCategory(cat);
       setViewLevel('middle');
-      setMiddleCurrentIndex(0);
-      setMiddleSelectedKeys(new Set());
+      setMiddleCurrentIndex(nextIndex);
+      setMiddleSelectedKeys(nextSelected);
       setShiftAnchorIndex(null);
       setTaggingOpen(false);
     },
-    [activeCategory, isOwner, canEdit],
+    [viewLevel, activeCategory, middleCurrentIndex, middleItems, isOwner, canEdit],
   );
 
   const openOriginalCollection = useCallback(() => {
@@ -1628,12 +1653,17 @@ export default function App() {
     flashToast(`Redid: ${last.label}`);
   }, [canEdit, redoStack, flashToast]);
 
-  // 'v' / View toggle strictly between two middle-view places ('top' is never one of those places)
+  // 'v' / View toggle: restores previous Middle View (and its saved current item); from Top View re-enters last Middle View
   const handleToggleLastMiddleView = useCallback(() => {
-    if (viewLevel !== 'middle' || !prevMiddleCategory) return;
+    if (viewLevel === 'top') {
+      if (!hasVisitedMiddleRef.current) return;
+      enterCategory(activeCategory, false, true);
+      return;
+    }
+    if (!prevMiddleCategory) return;
     const target = prevMiddleCategory;
     setPrevMiddleCategory(activeCategory);
-    enterCategory(target, false);
+    enterCategory(target, false, true);
   }, [viewLevel, prevMiddleCategory, activeCategory, enterCategory]);
 
   // Create collection or tag (includes any selected drawings when created from Middle View)
@@ -1990,13 +2020,19 @@ export default function App() {
     if (!authReady || !roleResolved) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing) return;
+
+      // Never intercept Alt/Option+* browser or OS shortcuts, or dual Ctrl+Meta combos
+      if (e.altKey || (e.ctrlKey && e.metaKey)) return;
+
       const target = e.target as HTMLElement | null;
       const isEditingText =
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
-          target.isContentEditable);
+          target.isContentEditable ||
+          Boolean(target.closest('[contenteditable="true"], [role="textbox"]')));
 
       if (
         isEditingText ||
@@ -2011,77 +2047,151 @@ export default function App() {
 
       const key = e.key;
       const lower = key.toLowerCase();
-      const ctrl = e.ctrlKey || e.metaKey;
+      const mod = e.ctrlKey || e.metaKey;
       const shift = e.shiftKey;
 
-      // Never intercept Alt+* browser/OS shortcuts
-      if (e.altKey) return;
+      const hasNativeTextSelection = () => {
+        const sel = window.getSelection();
+        return Boolean(sel && sel.toString().length > 0);
+      };
 
-      // Undo (Ctrl+Z) / Redo (Ctrl+Shift+Z) — editors only
-      if (canEdit && ctrl && !shift && lower === 'z') {
-        e.preventDefault();
-        void handleUndo();
-        return;
-      }
-      if (canEdit && ctrl && shift && lower === 'z') {
-        e.preventDefault();
-        void handleRedo();
-        return;
-      }
+      const selectedItems = getSelectedMiddleItems();
+      const hasSelectedDrawings = selectedItems.some((it) => it.itemType === 'drawing');
+      const hasCopyableItem =
+        canEdit &&
+        (viewLevel === 'top'
+          ? selectedItems.some((it) => it.itemType === 'collection' || it.itemType === 'tag')
+          : hasSelectedDrawings);
+      const hasCuttableItem =
+        canEdit &&
+        viewLevel !== 'top' &&
+        !isLockedOriginal &&
+        activeCategory.kind !== 'trash' &&
+        hasSelectedDrawings;
+      const hasPasteTarget =
+        canEdit &&
+        Boolean(clipboard && clipboard.ids.length > 0) &&
+        !(viewLevel === 'middle' && (isLockedOriginal || activeCategory.kind === 'trash'));
+      const hasDeletableItem =
+        canEdit &&
+        (viewLevel === 'top'
+          ? selectedItems.some(
+              (it) =>
+                (it.itemType === 'collection' &&
+                  !it.collection?.locked &&
+                  it.id !== SYNTHETIC_ORIGINAL_ID) ||
+                it.itemType === 'tag',
+            )
+          : selectedItems.length > 0 &&
+            !isLockedOriginal &&
+            (isOwner || activeCategory.kind !== 'trash'));
 
-      // Select All (Ctrl+A only, not Ctrl+Shift+A)
-      if (ctrl && !shift && lower === 'a') {
-        e.preventDefault();
-        handleSelectAll();
-        return;
-      }
-
-      // Standard Ctrl+C / X / V only (never block Ctrl+Shift+C DevTools inspector, etc.)
-      if (canEdit && ctrl && !shift && lower === 'c') {
-        e.preventDefault();
-        handleCopy();
-        return;
-      }
-      if (canEdit && ctrl && !shift && lower === 'x') {
-        e.preventDefault();
-        void handleCut();
-        return;
-      }
-      if (canEdit && ctrl && !shift && lower === 'v') {
-        e.preventDefault();
-        void handlePaste();
-        return;
-      }
-
-      // Delete / Backspace (editors only; Ctrl+Delete photo trashing is owner-only inside handleDelete)
-      if (canEdit && !shift && (key === 'Delete' || key === 'Backspace')) {
-        e.preventDefault();
-        void handleDelete(ctrl);
-        return;
-      }
-
-      // Escape (plain only)
-      if (!ctrl && !shift && key === 'Escape') {
-        e.preventDefault();
-        if (document.activeElement instanceof HTMLButtonElement) {
-          document.activeElement.blur();
+      // Strict Ctrl/Cmd allowlist: never intercept browser/OS shortcuts (Ctrl+U/I/J/K/R/L/T/W/N/P/D/F/H/S, Ctrl+Shift+I/J/C/R/T/N, Cmd+Arrows, etc.)
+      if (mod) {
+        if (shift) {
+          if (canEdit && lower === 'z' && redoStack.length > 0) {
+            e.preventDefault();
+            void handleRedo();
+          }
+          return;
         }
-        handleEscape();
+
+        if (canEdit && lower === 'z' && undoStack.length > 0) {
+          e.preventDefault();
+          void handleUndo();
+          return;
+        }
+
+        if (
+          lower === 'a' &&
+          (viewLevel === 'top' || viewLevel === 'middle') &&
+          middleItems.length > 0 &&
+          !hasNativeTextSelection()
+        ) {
+          e.preventDefault();
+          handleSelectAll();
+          return;
+        }
+
+        if (lower === 'c' && hasCopyableItem && !hasNativeTextSelection()) {
+          e.preventDefault();
+          handleCopy();
+          return;
+        }
+
+        if (lower === 'x' && hasCuttableItem && !hasNativeTextSelection()) {
+          e.preventDefault();
+          void handleCut();
+          return;
+        }
+
+        if (lower === 'v' && hasPasteTarget && !hasNativeTextSelection()) {
+          e.preventDefault();
+          void handlePaste();
+          return;
+        }
+
+        if (
+          isOwner &&
+          (key === 'Delete' || key === 'Backspace') &&
+          (viewLevel === 'middle' || viewLevel === 'bottom') &&
+          activeCategory.kind !== 'trash' &&
+          hasSelectedDrawings
+        ) {
+          e.preventDefault();
+          void handleDelete(true);
+        }
         return;
       }
 
-      // Enter (plain only)
-      if (!ctrl && !shift && key === 'Enter') {
+      // From here down, Ctrl, Meta, and Alt are guaranteed false.
+
+      // Plain Delete / Backspace (only when current view has a deletable selection)
+      if (!shift && (key === 'Delete' || key === 'Backspace') && hasDeletableItem) {
         e.preventDefault();
-        if (document.activeElement instanceof HTMLButtonElement) {
-          document.activeElement.blur();
+        void handleDelete(false);
+        return;
+      }
+
+      // Escape (plain only, and only when an in-app layer/selection can be dismissed)
+      if (!shift && key === 'Escape') {
+        const hasEscapeAction =
+          taggingOpen ||
+          viewLevel === 'bottom' ||
+          viewLevel === 'middle' ||
+          middleSelectedKeys.size > 0 ||
+          mobileCtrlArmed ||
+          mobileShiftArmed;
+        if (hasEscapeAction) {
+          e.preventDefault();
+          if (document.activeElement instanceof HTMLButtonElement) {
+            document.activeElement.blur();
+          }
+          handleEscape();
         }
-        handleEnter();
+        return;
+      }
+
+      // Enter (plain only; never steal Enter from native links or when Bottom View is open)
+      if (!shift && key === 'Enter') {
+        if (target?.closest('a[href]')) return;
+        const hasEnterAction =
+          taggingOpen ||
+          ((viewLevel === 'top' || viewLevel === 'middle') &&
+            middleSelectedKeys.size <= 1 &&
+            middleCurrentIndex >= 0);
+        if (hasEnterAction) {
+          e.preventDefault();
+          if (document.activeElement instanceof HTMLButtonElement) {
+            document.activeElement.blur();
+          }
+          handleEnter();
+        }
         return;
       }
 
       // Overlaid Tagging Mode ('t' / Shift+T in Middle & Bottom views, editors only)
-      if (canEdit && !ctrl && lower === 't' && (viewLevel === 'middle' || viewLevel === 'bottom')) {
+      if (canEdit && lower === 't' && (viewLevel === 'middle' || viewLevel === 'bottom')) {
         e.preventDefault();
         if (!taggingOpen) {
           setTaggingOpen(true);
@@ -2091,22 +2201,26 @@ export default function App() {
         return;
       }
 
-      // 'v' toggle previous Middle View (plain only)
-      if (!ctrl && !shift && lower === 'v' && viewLevel === 'middle') {
-        e.preventDefault();
-        handleToggleLastMiddleView();
+      // 'v' toggle previous current Middle View (plain only, when a target exists)
+      if (!shift && lower === 'v') {
+        const canToggleV =
+          viewLevel === 'top' ? hasVisitedMiddleRef.current : Boolean(prevMiddleCategory);
+        if (canToggleV) {
+          e.preventDefault();
+          handleToggleLastMiddleView();
+        }
         return;
       }
 
       // 'n' create new collection/tag (plain only, editors only)
-      if (canEdit && !ctrl && !shift && lower === 'n' && (viewLevel === 'top' || viewLevel === 'middle')) {
+      if (canEdit && !shift && lower === 'n' && (viewLevel === 'top' || viewLevel === 'middle')) {
         e.preventDefault();
         openCreateModal('collection');
         return;
       }
 
       // 'r' rename current/selected unlocked collection or tag (plain only, editors only)
-      if (canEdit && !ctrl && !shift && lower === 'r' && !taggingOpen) {
+      if (canEdit && !shift && lower === 'r' && !taggingOpen) {
         if (viewLevel === 'top') {
           const cur = middleItems[middleCurrentIndex];
           if (cur && cur.itemType === 'collection' && cur.collection && !cur.collection.locked) {
@@ -2133,18 +2247,18 @@ export default function App() {
         }
       }
 
-      // Vim-style clipboard shortcuts (plain only, editors only)
-      if (canEdit && !ctrl && !shift && lower === 'y') {
+      // Vim-style clipboard shortcuts (plain only, editors only, when applicable)
+      if (!shift && lower === 'y' && hasCopyableItem) {
         e.preventDefault();
         handleCopy();
         return;
       }
-      if (canEdit && !ctrl && !shift && lower === 'd') {
+      if (!shift && lower === 'd' && hasCuttableItem) {
         e.preventDefault();
         void handleCut();
         return;
       }
-      if (canEdit && !ctrl && !shift && lower === 'p') {
+      if (!shift && lower === 'p' && hasPasteTarget) {
         e.preventDefault();
         void handlePaste();
         return;
@@ -2153,20 +2267,18 @@ export default function App() {
       // Discrete 'l' shortcut: add current/selected drawing(s) to 'liked' collection (plain only, editors only)
       if (
         canEdit &&
-        !ctrl &&
         !shift &&
         lower === 'l' &&
         !taggingOpen &&
-        (viewLevel === 'middle' || viewLevel === 'bottom')
+        (viewLevel === 'middle' || viewLevel === 'bottom') &&
+        hasSelectedDrawings
       ) {
         e.preventDefault();
         void handleAddToLiked();
         return;
       }
 
-      // Directional navigation (never intercept Ctrl+Shift+* browser shortcuts like Ctrl+Shift+I DevTools)
-      if (ctrl && shift) return;
-
+      // Directional navigation (never Ctrl/Meta/Alt; Shift allowed in grid views for range selection)
       const isNavKey =
         lower === 'u' ||
         lower === 'i' ||
@@ -2180,7 +2292,7 @@ export default function App() {
       if (!isNavKey) return;
 
       if (taggingOpen) {
-        if (ctrl || shift) return;
+        if (shift) return;
         e.preventDefault();
         const delta =
           lower === 'u' || lower === 'j' || key === 'ArrowUp' || key === 'ArrowLeft' ? -1 : 1;
@@ -2191,7 +2303,7 @@ export default function App() {
       if (viewLevel === 'top' || viewLevel === 'middle') {
         e.preventDefault();
         const useShift = shift || mobileShiftArmed;
-        const useCtrl = ctrl || mobileCtrlArmed;
+        const useCtrl = mobileCtrlArmed;
 
         if (lower === 'j' || key === 'ArrowLeft') {
           middleDesiredColXRef.current = null;
@@ -2220,7 +2332,7 @@ export default function App() {
       }
 
       if (viewLevel === 'bottom') {
-        if (ctrl || shift) return;
+        if (shift) return;
         e.preventDefault();
         if (lower === 'u' || lower === 'j' || key === 'ArrowLeft' || key === 'ArrowUp') {
           navigateBottom(-1);
@@ -2236,6 +2348,8 @@ export default function App() {
     authReady,
     roleResolved,
     canEdit,
+    isOwner,
+    isLockedOriginal,
     ingestOpen,
     cloudflareOpen,
     approvedUsersOpen,
@@ -2245,11 +2359,17 @@ export default function App() {
     taggingOpen,
     middleItems,
     middleCurrentIndex,
+    middleSelectedKeys,
     activeCategory,
+    prevMiddleCategory,
     activeCollectionObj,
     activeTagObj,
+    clipboard,
+    undoStack.length,
+    redoStack.length,
     mobileShiftArmed,
     mobileCtrlArmed,
+    getSelectedMiddleItems,
     handleUndo,
     handleRedo,
     handleSelectAll,
