@@ -313,14 +313,14 @@ export function TopBar({
     );
   }
 
-  // Top Level Top Bar: NO hamburger and NO location names — text Sign In/Out top-left, Eclipse + Download top-right
+  // Top Level Top Bar: floating overlay matching Middle/Bottom views so grid starts with zero extra top offset
   if (isTop) {
     return (
       <header
         ref={barRef}
-        className="relative z-30 shrink-0 w-full flex items-center justify-between gap-2 bg-transparent select-none"
+        className="fixed top-0 inset-x-0 z-30 pointer-events-none w-full flex items-center justify-between gap-2 bg-transparent select-none"
       >
-        <div className="flex items-center gap-0">
+        <div className="pointer-events-auto flex items-center gap-0">
           <button
             type="button"
             onMouseDown={(e) => e.preventDefault()}
@@ -336,7 +336,7 @@ export function TopBar({
           </button>
         </div>
 
-        <div className="flex items-center gap-0 shrink-0">
+        <div className="pointer-events-auto flex items-center gap-0 shrink-0">
           <button
             type="button"
             onMouseDown={(e) => e.preventDefault()}

@@ -12,6 +12,8 @@ import type { ArchiveMeta, ArchiveTag, Drawing } from '../types/archive';
 
 interface BottomViewProps {
   drawing: Drawing | null;
+  prevDrawing?: Drawing | null;
+  nextDrawing?: Drawing | null;
   index: number;
   total: number;
   tags: ArchiveTag[];
@@ -29,6 +31,8 @@ const MOBILE_CORNER_BTN =
 
 export function BottomView({
   drawing,
+  prevDrawing = null,
+  nextDrawing = null,
   index,
   total,
   tags,
@@ -40,13 +44,8 @@ export function BottomView({
   onDownload,
   onRemoveTag,
 }: BottomViewProps) {
-  const [previewSrc, setPreviewSrc] = useState<string | null>(() => {
-    if (!drawing || isOversize) return null;
-    return getPreview500Url(drawing, meta) || getMemoryPreview500Url(drawing.id);
-  });
-  const [originalHref, setOriginalHref] = useState<string | null>(() =>
-    drawing ? getOriginalR2Url(drawing, meta) : null,
-  );
+  const [localPreview, setLocalPreview] = useState<{ id: string; url: string } | null>(null);
+  const [localOriginal, setLocalOriginal] = useState<{ id: string; url: string } | null>(null);
   const touchStart = useRef<{ x: number; y: number; time: number } | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
@@ -57,52 +56,39 @@ export function BottomView({
     }
   }, [drawing?.id]);
 
-  // Prefer direct remote URL so the browser HTTP/image cache serves and streams it natively;
-  // fall back to IndexedDB only for local-only drawings not yet uploaded to R2.
+  // Derive remote URLs synchronously so navigating left/right NEVER flashes the previous drawing's src
+  const directPreviewUrl = !drawing || isOversize ? null : getPreview500Url(drawing, meta);
+  const directOriginalUrl = drawing ? getOriginalR2Url(drawing, meta) : null;
+  const cachedMemPreviewUrl =
+    !drawing || isOversize || directPreviewUrl ? null : getMemoryPreview500Url(drawing.id);
+
+  // Fall back to IndexedDB only for local-only drawings not yet uploaded to R2
   useEffect(() => {
     let active = true;
     let origObjectUrl: string | null = null;
     const controller = new AbortController();
 
-    if (!drawing) {
-      setPreviewSrc(null);
-      setOriginalHref(null);
+    if (!drawing || isOversize || directPreviewUrl) {
       return;
     }
 
-    const r2Preview = getPreview500Url(drawing, meta);
-    const r2Original = getOriginalR2Url(drawing, meta);
-    setOriginalHref(r2Original || null);
-
-    if (isOversize) {
-      setPreviewSrc(null);
-      return;
-    }
-
-    if (r2Preview) {
-      setPreviewSrc(r2Preview);
-      return;
-    }
-
-    const memPreview = getMemoryPreview500Url(drawing.id);
-    setPreviewSrc(memPreview);
-
+    const drawingId = drawing.id;
     const loadLocal = async () => {
-      if (!memPreview) {
-        const blob = await resolvePreview500Blob(drawing.id, null, controller.signal);
+      if (!cachedMemPreviewUrl) {
+        const blob = await resolvePreview500Blob(drawingId, null, controller.signal);
         if (!active || controller.signal.aborted) return;
         if (blob) {
-          const url = cacheMemoryPreview500Blob(drawing.id, blob);
-          setPreviewSrc(url);
+          const url = cacheMemoryPreview500Blob(drawingId, blob);
+          setLocalPreview({ id: drawingId, url });
         }
       }
 
-      if (!r2Original) {
-        const localOrig = await getLocalOriginalBlob(drawing.id).catch(() => undefined);
+      if (!directOriginalUrl) {
+        const localOrig = await getLocalOriginalBlob(drawingId).catch(() => undefined);
         if (!active) return;
         if (localOrig?.blob) {
           origObjectUrl = URL.createObjectURL(localOrig.blob);
-          setOriginalHref(origObjectUrl);
+          setLocalOriginal({ id: drawingId, url: origObjectUrl });
         }
       }
     };
@@ -114,7 +100,25 @@ export function BottomView({
       controller.abort();
       if (origObjectUrl) URL.revokeObjectURL(origObjectUrl);
     };
-  }, [drawing?.id, drawing?.r2Key, meta?.r2PublicBaseUrl, meta?.useCfTransform, isOversize]);
+  }, [drawing?.id, isOversize, directPreviewUrl, directOriginalUrl, cachedMemPreviewUrl]);
+
+  // Silently preload adjacent drawings into the browser cache for instant left/right stepping
+  useEffect(() => {
+    const urls: string[] = [];
+    if (nextDrawing) {
+      const u = getPreview500Url(nextDrawing, meta);
+      if (u) urls.push(u);
+    }
+    if (prevDrawing) {
+      const u = getPreview500Url(prevDrawing, meta);
+      if (u) urls.push(u);
+    }
+    for (const u of urls) {
+      const img = new Image();
+      img.referrerPolicy = 'no-referrer';
+      img.src = u;
+    }
+  }, [prevDrawing?.id, prevDrawing?.r2Key, nextDrawing?.id, nextDrawing?.r2Key, meta?.r2PublicBaseUrl, meta?.useCfTransform]);
 
   if (!drawing) {
     return (
@@ -123,6 +127,13 @@ export function BottomView({
       </div>
     );
   }
+
+  const previewSrc =
+    directPreviewUrl ||
+    cachedMemPreviewUrl ||
+    (localPreview?.id === drawing.id ? localPreview.url : null);
+  const originalHref =
+    directOriginalUrl || (localOriginal?.id === drawing.id ? localOriginal.url : null);
 
   const appliedTags = drawing.tagIds
     .map((tid) => tags.find((t) => t.id === tid && !t.trashed))
@@ -200,21 +211,20 @@ export function BottomView({
         <ArrowRight size={18} />
       </button>
 
-      {/* Full-viewport centered image stage (exact 100vh with floating controls; zero loading placeholder) */}
-      <div className="min-h-screen w-full flex items-center justify-center p-6">
+      {/* Exact 100dvh vertically centered image stage with zero extra top margin and instant img remount on nav */}
+      <div className="min-h-dvh w-full flex items-center justify-center px-2 py-2 md:p-6">
         {isOversize ? (
-          <div className="w-[60vw] h-[60vh] invisible" aria-hidden="true" />
+          <div className="w-[60vw] h-[60dvh] invisible" aria-hidden="true" />
         ) : (
           previewSrc && (
-            <div className="outline-current inline-flex items-center justify-center max-w-full">
-              <img
-                src={previewSrc}
-                alt={drawing.originalFilename}
-                draggable={false}
-                referrerPolicy="no-referrer"
-                className="max-w-[92vw] max-h-[86vh] w-auto h-auto object-contain block"
-              />
-            </div>
+            <img
+              key={drawing.id}
+              src={previewSrc}
+              alt={drawing.originalFilename}
+              draggable={false}
+              referrerPolicy="no-referrer"
+              className="max-w-full max-h-[calc(100dvh-16px)] md:max-w-[92vw] md:max-h-[88dvh] w-auto h-auto object-contain block"
+            />
           )
         )}
       </div>

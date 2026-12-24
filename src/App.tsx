@@ -2977,7 +2977,7 @@ export default function App() {
       : `${activeCategory.kind}:${activeCategory.id || ''}:${navRestoreNonce}`;
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[var(--bg)] text-[var(--fg)] overflow-hidden">
+    <div className="h-dvh w-screen flex flex-col bg-[var(--bg)] text-[var(--fg)] overflow-hidden">
       {/* Top View Top Bar only */}
       {viewLevel === 'top' && topBarNode}
 
@@ -3059,6 +3059,8 @@ export default function App() {
       ) : (
         <BottomView
           drawing={currentBottomDrawing}
+          prevDrawing={drawingOnlyItems[bottomDrawingPos - 1]?.drawing ?? null}
+          nextDrawing={drawingOnlyItems[bottomDrawingPos + 1]?.drawing ?? null}
           index={bottomDrawingPos}
           total={drawingOnlyItems.length}
           tags={tags}

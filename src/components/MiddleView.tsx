@@ -430,12 +430,12 @@ export function MiddleView({
     const vEl = virtualContainerRef.current;
     if (!container || !vEl) {
       const h = container?.clientHeight ?? viewportHeight;
-      return canPrepend ? h * 0.5 + 14 : h * 0.5 - 35;
+      return isLockedOriginal ? h * 0.5 - 115 : h * 0.5 - 75;
     }
     const cRect = container.getBoundingClientRect();
     const vRect = vEl.getBoundingClientRect();
     return container.scrollTop + (vRect.top - cRect.top);
-  }, [canPrepend, viewportHeight]);
+  }, [isLockedOriginal, viewportHeight]);
 
   const scrollToIndexInstant = useCallback(
     (globalIndex: number, mode: 'return' | 'navigate' = 'navigate') => {
@@ -464,17 +464,10 @@ export function MiddleView({
         suppressScrollUntil.current = Date.now() + 160;
 
         const contentOffsetTop = getVirtualContentOffsetTop();
-        let targetTop: number;
-        if (mode === 'return') {
-          const colPos = Math.max(0, row.indices.indexOf(globalIndex));
-          const rowLen = Math.max(1, row.indices.length);
-          const targetFrac = (colPos + 0.5) / rowLen;
-          targetTop =
-            contentOffsetTop + row.top + targetFrac * row.height - container.clientHeight / 2;
-        } else {
-          targetTop = contentOffsetTop + row.top + row.height / 2 - container.clientHeight / 2;
-        }
-        const clampedTop = Math.max(0, targetTop);
+        const clampedTop =
+          rowIdx === 0
+            ? 0
+            : Math.max(0, contentOffsetTop + row.top + row.height / 2 - container.clientHeight / 2);
         container.scrollTop = clampedTop;
         setWindowScrollTop(Math.floor(clampedTop / SCROLL_BUCKET_PX) * SCROLL_BUCKET_PX);
         return;
@@ -490,11 +483,14 @@ export function MiddleView({
       const rowIndices: number[] = [];
       let rowTop = tRect.top;
       let rowBottom = tRect.bottom;
+      let hasRowAbove = false;
       const entries = Array.from(tileRefs.current.entries()).sort((a, b) => a[0] - b[0]);
       for (const [idx, el] of entries) {
         const r = el.getBoundingClientRect();
         const midY = r.top + r.height / 2;
-        if (Math.abs(midY - tMidY) < 40) {
+        if (midY < tMidY - 40) {
+          hasRowAbove = true;
+        } else if (Math.abs(midY - tMidY) < 40) {
           rowIndices.push(idx);
           rowTop = Math.min(rowTop, r.top);
           rowBottom = Math.max(rowBottom, r.bottom);
@@ -509,14 +505,8 @@ export function MiddleView({
       activeRowIndicesRef.current = rowIndices;
       suppressScrollUntil.current = Date.now() + 160;
 
-      if (mode === 'return') {
-        const colPos = Math.max(0, rowIndices.indexOf(globalIndex));
-        const rowLen = Math.max(1, rowIndices.length);
-        const rowHeight = Math.max(1, rowBottom - rowTop);
-        const targetFrac = (colPos + 0.5) / rowLen;
-        const targetTop =
-          container.scrollTop + (rowTop - cRect.top) + targetFrac * rowHeight - cRect.height / 2;
-        container.scrollTop = Math.max(0, targetTop);
+      if (!hasRowAbove) {
+        container.scrollTop = 0;
       } else {
         const rowMidY = (rowTop + rowBottom) / 2;
         const targetTop = container.scrollTop + (rowMidY - cRect.top) - cRect.height / 2;
@@ -565,37 +555,40 @@ export function MiddleView({
 
           const contentOffsetTop = getVirtualContentOffsetTop();
           const relCenterY = container.scrollTop + container.clientHeight / 2 - contentOffsetTop;
+          const firstRow = tileRows[0];
+          const firstRowMidY = firstRow.top + firstRow.height / 2;
 
-          if (canPrepend && relCenterY < tileRows[0].top) {
-            activeRowIndicesRef.current = null;
-            if (currentIndex !== -1) onScrollCurrentIndex(-1);
+          // Upper limit of scroll always makes the 1st item current
+          if (container.scrollTop <= 2 || relCenterY <= firstRowMidY) {
+            activeRowIndicesRef.current = firstRow.indices;
+            const targetIndex = firstRow.indices[0];
+            if (targetIndex !== currentIndex) {
+              onScrollCurrentIndex(targetIndex);
+            }
             return;
           }
 
-          // Binary search for the tile row whose vertical midpoint is closest to relCenterY
+          // Binary search for the largest tile row whose vertical midpoint is <= relCenterY
           let lo = 0;
           let hi = tileRows.length - 1;
           while (lo < hi) {
-            const mid = (lo + hi) >> 1;
+            const mid = (lo + hi + 1) >> 1;
             const rowMidY = tileRows[mid].top + tileRows[mid].height / 2;
-            if (rowMidY < relCenterY) lo = mid + 1;
-            else hi = mid;
-          }
-          let closestRow = tileRows[lo];
-          if (lo > 0) {
-            const prevRow = tileRows[lo - 1];
-            const dCur = Math.abs(closestRow.top + closestRow.height / 2 - relCenterY);
-            const dPrev = Math.abs(prevRow.top + prevRow.height / 2 - relCenterY);
-            if (dPrev < dCur) closestRow = prevRow;
+            if (rowMidY <= relCenterY) lo = mid;
+            else hi = mid - 1;
           }
 
-          activeRowIndicesRef.current = closestRow.indices;
-          const progress = Math.min(
-            0.999,
-            Math.max(0, (relCenterY - closestRow.top) / Math.max(1, closestRow.height)),
-          );
-          const colIdx = Math.floor(progress * closestRow.indices.length);
-          const targetIndex = closestRow.indices[colIdx] ?? closestRow.indices[0];
+          const activeRow = tileRows[lo];
+          const bandStart = activeRow.top + activeRow.height / 2;
+          const bandHeight =
+            lo < tileRows.length - 1
+              ? Math.max(1, tileRows[lo + 1].top + tileRows[lo + 1].height / 2 - bandStart)
+              : Math.max(1, activeRow.height / 2);
+
+          activeRowIndicesRef.current = activeRow.indices;
+          const progress = Math.min(0.999, Math.max(0, (relCenterY - bandStart) / bandHeight));
+          const colIdx = Math.floor(progress * activeRow.indices.length);
+          const targetIndex = activeRow.indices[colIdx] ?? activeRow.indices[0];
 
           if (targetIndex !== currentIndex) {
             onScrollCurrentIndex(targetIndex);
@@ -623,30 +616,34 @@ export function MiddleView({
         }
 
         if (rows.length === 0) return;
+        rows.sort((a, b) => a.midY - b.midY);
 
-        // In unlocked Middle View collections/tags, scrolling slightly above row 0 enters index -1 (paste at beginning)
-        if (canPrepend && centerY < rows[0].top) {
-          activeRowIndicesRef.current = null;
-          if (currentIndex !== -1) onScrollCurrentIndex(-1);
+        // Upper limit of scroll always makes the 1st item current
+        if (container.scrollTop <= 2 || centerY <= rows[0].midY) {
+          activeRowIndicesRef.current = rows[0].indices;
+          const targetIndex = rows[0].indices[0];
+          if (targetIndex !== currentIndex) {
+            onScrollCurrentIndex(targetIndex);
+          }
           return;
         }
 
-        let closestRow = rows[0];
-        let bestRowDist = Math.abs(rows[0].midY - centerY);
-        for (const row of rows) {
-          const d = Math.abs(row.midY - centerY);
-          if (d < bestRowDist) {
-            bestRowDist = d;
-            closestRow = row;
-          }
+        let activeRowIdx = 0;
+        for (let r = 0; r < rows.length; r++) {
+          if (rows[r].midY <= centerY) activeRowIdx = r;
+          else break;
         }
+        const activeRow = rows[activeRowIdx];
+        const bandStart = activeRow.midY;
+        const bandHeight =
+          activeRowIdx < rows.length - 1
+            ? Math.max(1, rows[activeRowIdx + 1].midY - bandStart)
+            : Math.max(1, activeRow.bottom - bandStart);
 
-        activeRowIndicesRef.current = closestRow.indices;
-
-        const rowHeight = Math.max(1, closestRow.bottom - closestRow.top);
-        const progress = Math.min(0.999, Math.max(0, (centerY - closestRow.top) / rowHeight));
-        const colIdx = Math.floor(progress * closestRow.indices.length);
-        const targetIndex = closestRow.indices[colIdx] ?? closestRow.indices[0];
+        activeRowIndicesRef.current = activeRow.indices;
+        const progress = Math.min(0.999, Math.max(0, (centerY - bandStart) / bandHeight));
+        const colIdx = Math.floor(progress * activeRow.indices.length);
+        const targetIndex = activeRow.indices[colIdx] ?? activeRow.indices[0];
 
         if (targetIndex !== currentIndex) {
           onScrollCurrentIndex(targetIndex);
@@ -659,7 +656,7 @@ export function MiddleView({
       container.removeEventListener('scroll', handleScroll);
       if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [isVirtualized, virtualLayout, getVirtualContentOffsetTop, canPrepend, currentIndex, onScrollCurrentIndex]);
+  }, [isVirtualized, virtualLayout, getVirtualContentOffsetTop, currentIndex, onScrollCurrentIndex]);
 
   const setTileEl = (globalIdx: number) => (el: HTMLDivElement | null) => {
     if (el) tileRefs.current.set(globalIdx, el);
@@ -989,7 +986,7 @@ export function MiddleView({
     }
 
     // Full-height virtualized Middle View (collections, locked original, tags)
-    const topPadApprox = canPrepend ? viewportHeight * 0.5 + 14 : viewportHeight * 0.5 - 35;
+    const topPadApprox = isLockedOriginal ? viewportHeight * 0.5 - 115 : viewportHeight * 0.5 - 75;
     const visStartY = windowScrollTop - topPadApprox - VIRTUAL_OVERSCAN_PX;
     const visEndY = windowScrollTop - topPadApprox + viewportHeight + VIRTUAL_OVERSCAN_PX;
 
@@ -1045,7 +1042,7 @@ export function MiddleView({
     virtualLayout,
     windowScrollTop,
     viewportHeight,
-    canPrepend,
+    isLockedOriginal,
     currentIndex,
     selectedKeys,
     meta,
@@ -1053,9 +1050,23 @@ export function MiddleView({
     confirmEmpty,
   ]);
 
+  const gridTopPadClass = isTopLevel
+    ? 'pt-[calc(50dvh-118px)]'
+    : isTrash
+      ? items.length > 0 && onEmptyTrash
+        ? items[0]?.itemType === 'drawing'
+          ? 'pt-[calc(50dvh-156px)]'
+          : 'pt-[calc(50dvh-166px)]'
+        : items[0]?.itemType === 'drawing'
+          ? 'pt-[calc(50dvh-108px)]'
+          : 'pt-[calc(50dvh-118px)]'
+      : isLockedOriginal
+        ? 'pt-[calc(50dvh-115px)]'
+        : 'pt-[calc(50dvh-75px)]';
+
   return (
     <div className="flex-1 flex flex-col min-h-0 bg-[var(--bg)] text-[var(--fg)]">
-      {/* Main full-height grid (above-first-item scroll buffer only in Middle View, not Top View) */}
+      {/* Main full-height grid: row 0 centered at exact 50dvh at scrollTop = 0 with zero extra top margin */}
       <div
         ref={scrollRef}
         onClick={(e) => {
@@ -1066,13 +1077,7 @@ export function MiddleView({
       >
         <div
           ref={gridRef}
-          className={`max-w-[1400px] mx-auto pb-[50vh] ${
-            isTopLevel
-              ? 'pt-[calc(50vh-57px)]'
-              : canPrepend
-                ? 'pt-[calc(50vh+14px)]'
-                : 'pt-[calc(50vh-35px)]'
-          }`}
+          className={`max-w-[1400px] mx-auto pb-[50dvh] ${gridTopPadClass}`}
         >
           {items.length === 0 ? (
             <div className="py-16 text-center text-sm text-[var(--muted)]">
